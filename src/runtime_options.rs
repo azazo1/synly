@@ -62,6 +62,7 @@ pub fn runtime_options_from_config(
         native_scroll_windows_to_macos: runtime.input.native_scroll_windows_to_macos,
         block_switch_on_press: runtime.input.block_switch_on_press,
         filter_app_events: runtime.input.filter_app_events,
+        keep_awake: runtime.input.keep_awake,
         key_mapping: runtime.input.key_mapping.clone(),
         cursor_mode: runtime.input.cursor_mode,
     };

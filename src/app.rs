@@ -2220,6 +2220,7 @@ fn input_task_restart_required(
         || previous.native_scroll_windows_to_macos != next.native_scroll_windows_to_macos
         || previous.block_switch_on_press != next.block_switch_on_press
         || previous.filter_app_events != next.filter_app_events
+        || previous.keep_awake != next.keep_awake
         || previous.key_mapping != next.key_mapping
         || previous.cursor_mode != next.cursor_mode
         || previous_backend_generation != next_backend_generation
@@ -3696,6 +3697,7 @@ mod tests {
             native_scroll_windows_to_macos: false,
             block_switch_on_press: false,
             filter_app_events: false,
+            keep_awake: true,
             key_mapping: crate::input::KeyMappingConfig::default(),
             cursor_mode: crate::input::CursorMode::Desktop,
         };
@@ -4165,6 +4167,7 @@ mod tests {
                     native_scroll_windows_to_macos: false,
                     block_switch_on_press: false,
                     filter_app_events: false,
+                    keep_awake: true,
                     key_mapping: crate::input::KeyMappingConfig::default(),
                     cursor_mode: crate::input::CursorMode::Desktop,
                 },

@@ -1,7 +1,7 @@
 use super::schema::GuiState;
 use anyhow::{Context, Result, bail};
 
-pub(super) const MAIN_CONFIG_VERSION: u32 = 8;
+pub(super) const MAIN_CONFIG_VERSION: u32 = 9;
 pub(super) const GUI_STATE_VERSION: u32 = 1;
 pub(super) const IDENTITY_VERSION: u32 = 1;
 pub(super) const TRUSTED_DEVICES_VERSION: u32 = 1;
@@ -75,6 +75,14 @@ pub(super) fn migrate_main_config(raw: &str) -> Result<MainMigration> {
                 let clipboard = table.entry("clipboard".to_owned()).or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut().context("config.toml clipboard must be a table")?;
                 clipboard.entry("path".to_owned()).or_insert_with(|| toml::Value::String("auto".to_owned()));
                 version = 8;
+                set_version(&mut document, version, "config.toml")?;
+                migrated = true;
+            }
+            8 => {
+                let table = document.as_table_mut().context("config.toml must be a table")?;
+                let input = table.entry("input".to_owned()).or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut().context("config.toml input must be a table")?;
+                input.entry("keep_awake".to_owned()).or_insert(toml::Value::Boolean(true));
+                version = 9;
                 set_version(&mut document, version, "config.toml")?;
                 migrated = true;
             }

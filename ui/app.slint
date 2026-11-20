@@ -244,6 +244,7 @@ export component AppWindow inherits Window {
     in-out property <string> input-hotkey: "ctrl+alt+shift+esc";
     in-out property <bool> block-switch-on-press: false;
     in-out property <bool> filter-app-events: true;
+    in-out property <bool> keep-awake: true;
     in-out property <bool> reverse-mouse-wheel: false;
     in-out property <bool> reverse-trackpad: false;
     in-out property <bool> native-scroll-macos-to-windows: false;
@@ -713,6 +714,11 @@ export component AppWindow inherits Window {
                                 text: "过滤应用产生的按键/鼠标事件";
                                 checked <=> root.filter-app-events;
                                 Tooltip { text: @markdown("仅控制端生效: 过滤非 HID 来源的合成输入, 避免 IMK 幽灵键阻塞边缘切换"); }
+                            }
+                            CheckBox {
+                                text: "接受控制时保持系统清醒";
+                                checked <=> root.keep-awake;
+                                Tooltip { text: @markdown("本机接受控制期间阻止空闲休眠与熄屏; 控制方向为发送控制或关闭时不生效"); }
                             }
                             CheckBox {
                                 text: "反转鼠标滚轮";

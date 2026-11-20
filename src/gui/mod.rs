@@ -1166,6 +1166,7 @@ fn apply_settings_to_window(window: &AppWindow, runtime: &RuntimeConfig, setting
     window.set_input_hotkey(runtime.input.hotkey.clone().into());
     window.set_block_switch_on_press(runtime.input.block_switch_on_press);
     window.set_filter_app_events(runtime.input.filter_app_events);
+    window.set_keep_awake(runtime.input.keep_awake);
     window.set_reverse_mouse_wheel(runtime.input.reverse_mouse_wheel);
     window.set_reverse_trackpad(runtime.input.reverse_trackpad);
     let local_platform = InputPlatform::current();
@@ -1277,6 +1278,7 @@ fn settings_from_window(
             native_scroll_windows_to_macos: window.get_native_scroll_windows_to_macos(),
             block_switch_on_press: window.get_block_switch_on_press(),
             filter_app_events: window.get_filter_app_events(),
+            keep_awake: window.get_keep_awake(),
             key_mapping: current_input.key_mapping.clone(),
             cursor_mode: cursor_mode_from_index(window.get_cursor_mode_index()),
         },

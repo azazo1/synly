@@ -831,6 +831,24 @@ mod tests {
     }
 
     #[test]
+    fn keep_awake_migrates_enabled_and_round_trips_disabled() {
+        let dir = unique_test_dir("keep-awake");
+        let mut config = load_or_create_in_dir(&dir).unwrap();
+        assert!(config.runtime.input.keep_awake);
+        let mut legacy: toml::Value =
+            toml::from_str(&toml::to_string(&MainConfigFile::from(&config)).unwrap()).unwrap();
+        legacy["version"] = toml::Value::Integer(8);
+        legacy["input"].as_table_mut().unwrap().remove("keep_awake");
+        fs::write(dir.join(CONFIG_FILE_NAME), toml::to_string_pretty(&legacy).unwrap()).unwrap();
+        let migrated = load_or_create_in_dir(&dir).unwrap();
+        assert!(migrated.runtime.input.keep_awake);
+        config.runtime.input.keep_awake = false;
+        write_toml_atomic(&dir.join(CONFIG_FILE_NAME), &MainConfigFile::from(&config)).unwrap();
+        assert!(!load_or_create_in_dir(&dir).unwrap().runtime.input.keep_awake);
+        cleanup_dir(&dir);
+    }
+
+    #[test]
     fn legacy_monolithic_config_is_rejected_without_writes() {
         let dir = unique_test_dir("legacy");
         fs::create_dir_all(&dir).unwrap();

@@ -559,6 +559,7 @@ fn build_macos_native() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is missing"));
     let sources = [
         PathBuf::from("native/macos_audio.m"),
+        PathBuf::from("native/macos_awake.m"),
         PathBuf::from("native/macos_dock.m"),
         PathBuf::from("native/macos_permissions.m"),
     ];
@@ -609,4 +610,6 @@ fn build_macos_native() {
     println!("cargo:rustc-link-lib=framework=CoreAudio");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=ApplicationServices");
+    println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    println!("cargo:rustc-link-lib=framework=IOKit");
 }

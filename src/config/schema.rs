@@ -63,8 +63,15 @@ pub struct InputConfig {
     #[serde(default)]
     pub block_switch_on_press: bool,
     pub filter_app_events: bool,
+    /// 接受控制期间保持系统清醒, 防止被控端空闲熄屏.
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
     pub key_mapping: KeyMappingConfig,
     pub cursor_mode: CursorMode,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +137,7 @@ impl Default for InputConfig {
             native_scroll_windows_to_macos: false,
             block_switch_on_press: false,
             filter_app_events: true,
+            keep_awake: true,
             key_mapping: KeyMappingConfig::default(),
             cursor_mode: CursorMode::default(),
         }

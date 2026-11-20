@@ -1,6 +1,7 @@
 mod channel;
 mod geometry;
 mod hotkey;
+mod keep_awake;
 mod mapping;
 #[cfg(all(
     any(target_os = "macos", target_os = "windows"),

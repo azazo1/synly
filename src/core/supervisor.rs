@@ -1458,6 +1458,7 @@ mod tests {
                 native_scroll_windows_to_macos: false,
                 block_switch_on_press: false,
                 filter_app_events: false,
+                keep_awake: true,
                 key_mapping: crate::input::KeyMappingConfig::default(),
                 cursor_mode: crate::input::CursorMode::Desktop,
             },

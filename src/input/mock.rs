@@ -284,6 +284,7 @@ async fn run_mock_worker(
         native_scroll_windows_to_macos: mock_settings.native_windows_to_macos,
         block_switch_on_press: false,
         filter_app_events: mock_settings.filter_app_events,
+        keep_awake: false,
         key_mapping: KeyMappingConfig::default(),
         cursor_mode: crate::input::CursorMode::Desktop,
     };

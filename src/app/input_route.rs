@@ -107,7 +107,7 @@ mod tests {
     use std::path::PathBuf;
     use synly_core::transport::{stream::ByteStream, routing::RouteOffer};
     fn options() -> InputRuntimeOptions {
-        InputRuntimeOptions { mode: InputMode::Send, path: synly_core::transport::routing::PathPolicy::PreferBluetooth, edge: input::ScreenEdge::Left, hotkey: input::Hotkey::DEFAULT.parse().unwrap(), reverse_mouse_wheel: false, reverse_trackpad: false, native_scroll_macos_to_windows: false, native_scroll_windows_to_macos: false, block_switch_on_press: false, filter_app_events: false, key_mapping: input::KeyMappingConfig::default(), cursor_mode: input::CursorMode::Desktop }
+        InputRuntimeOptions { mode: InputMode::Send, path: synly_core::transport::routing::PathPolicy::PreferBluetooth, edge: input::ScreenEdge::Left, hotkey: input::Hotkey::DEFAULT.parse().unwrap(), reverse_mouse_wheel: false, reverse_trackpad: false, native_scroll_macos_to_windows: false, native_scroll_windows_to_macos: false, block_switch_on_press: false, filter_app_events: false, keep_awake: false, key_mapping: input::KeyMappingConfig::default(), cursor_mode: input::CursorMode::Desktop }
     }
     fn runtime(role: SessionRole) -> CapabilityTaskRuntime {
         CapabilityTaskRuntime::new(&crate::clipboard::ClipboardRuntimeOptions { path: synly_core::transport::routing::PathPolicy::Auto, max_file_bytes: 1024, max_cache_bytes: None, cache_dir: PathBuf::from(".tmp/input-route-unused") }, role)

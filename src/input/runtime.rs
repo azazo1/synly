@@ -1,4 +1,5 @@
 use super::channel::{InputChannelOffer, InputHostChannel};
+use super::keep_awake::KeepAwake;
 use super::mapping::KeyMapper;
 use super::platform::{self, NativeEvent};
 use super::protocol::{InputMessage, read_message, write_message};
@@ -50,6 +51,8 @@ pub struct InputRuntimeOptions {
     pub native_scroll_windows_to_macos: bool,
     pub block_switch_on_press: bool,
     pub filter_app_events: bool,
+    /// 接受控制期间保持系统清醒, 防止被控端空闲熄屏.
+    pub keep_awake: bool,
     pub key_mapping: KeyMappingConfig,
     pub cursor_mode: CursorMode,
 }
@@ -364,6 +367,8 @@ async fn run_established<T: AsyncByteStream + 'static>(
             .await
         }
         LocalInputRole::Receive => {
+            // 接受控制期间阻止被控端空闲休眠与熄屏.
+            let _keep_awake = options.keep_awake.then(KeepAwake::acquire).flatten();
             run_receiver_with_activity(
                 &mut incoming,
                 &incoming_motion,
@@ -2235,6 +2240,7 @@ mod tests {
             native_scroll_windows_to_macos: false,
             block_switch_on_press: false,
             filter_app_events: false,
+            keep_awake: true,
             key_mapping: KeyMappingConfig::default(),
             cursor_mode: super::CursorMode::Desktop,
         }
