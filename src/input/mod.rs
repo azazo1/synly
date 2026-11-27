@@ -14,6 +14,7 @@ mod protocol;
 pub mod receiver_mock;
 mod runtime;
 mod scroll;
+mod switch_guard;
 #[cfg(all(target_os = "macos", feature = "input-macos-trackpad-debug"))]
 pub mod trackpad_debug;
 #[cfg(target_os = "macos")]

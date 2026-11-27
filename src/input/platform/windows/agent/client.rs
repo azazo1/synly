@@ -538,6 +538,11 @@ impl InputBackend for AgentBackend {
         Ok(())
     }
 
+    fn set_keyboard_capture(&self, active: bool) -> Result<()> {
+        self.request(AgentRequest::SetKeyboardCapture(active))?;
+        Ok(())
+    }
+
     fn warp_cursor(&self, point: Point) -> Result<()> {
         self.request(AgentRequest::WarpCursor(point))?;
         Ok(())

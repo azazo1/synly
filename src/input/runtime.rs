@@ -4,6 +4,7 @@ use super::mapping::KeyMapper;
 use super::platform::{self, NativeEvent};
 use super::protocol::{InputMessage, read_message, write_message};
 use super::scroll::{PreciseWheelConverter, ScrollTransformer};
+use super::switch_guard::SwitchGuard;
 use super::{
     DisplayRect, Hotkey, InputMode, InputPlatform, KeyMappingConfig, KeySnapshot, LocalInputRole,
     ScreenEdge,
@@ -587,6 +588,7 @@ struct SenderControl {
     recovery: SenderRecoveryGuard,
     cooldown_until: Instant,
     local_pressed: PressedState,
+    switch_guard: Option<SwitchGuard>,
     pending_return_request: Option<(u64, f32)>,
     signals: InputSessionSignals,
 }
@@ -597,18 +599,60 @@ impl SenderControl {
         layout: super::DesktopLayout,
         edge: ScreenEdge,
         signals: InputSessionSignals,
-    ) -> Self {
+        block_switch_on_press: bool,
+    ) -> Result<Self> {
         signals.set_activity(false);
-        Self {
+        let mut control = Self {
             generation: 0,
             active: false,
             activation_confirmed: false,
             recovery: SenderRecoveryGuard::new(Arc::clone(&platform.backend), layout, edge),
             cooldown_until: Instant::now(),
             local_pressed: PressedState::default(),
+            switch_guard: block_switch_on_press.then(SwitchGuard::default),
             pending_return_request: None,
             signals,
+        };
+        if block_switch_on_press {
+            // 本机控制期间也监听短按, 避免仅轮询快照漏掉按下再松开的轨迹.
+            platform.backend.set_keyboard_capture(true)?;
+            control.refresh_pressed(platform);
         }
+        Ok(control)
+    }
+
+    fn refresh_pressed(&mut self, platform: &platform::PlatformHandle) {
+        match platform.backend.refresh_pressed_state() {
+            Ok(snapshot) => self.update_snapshot(&snapshot),
+            Err(error) => {
+                tracing::warn!(error = %error, "刷新本机按键状态失败, 保留事件累计状态");
+            }
+        }
+    }
+
+    fn update_snapshot(&mut self, snapshot: &KeySnapshot) {
+        let mut refreshed = PressedState::from_snapshot(snapshot);
+        for button in self.local_pressed.buttons.iter().copied() {
+            if button > 3 {
+                refreshed.buttons.insert(button);
+            }
+        }
+        self.local_pressed = refreshed;
+        self.update_switch_pressed(false);
+    }
+
+    fn update_switch_pressed(&mut self, newly_pressed: bool) {
+        if let Some(guard) = &mut self.switch_guard {
+            let now = Instant::now();
+            if newly_pressed {
+                guard.press(now);
+            }
+            guard.update_pressed(!self.local_pressed.is_empty(), now);
+        }
+    }
+
+    fn can_switch(&self) -> bool {
+        self.switch_guard.as_ref().is_none_or(SwitchGuard::can_switch)
     }
 
     fn deactivate(&mut self) {
@@ -617,6 +661,16 @@ impl SenderControl {
         self.activation_confirmed = false;
         self.cooldown_until = Instant::now() + RETURN_COOLDOWN;
         self.pending_return_request = None;
+    }
+}
+
+impl Drop for SenderControl {
+    fn drop(&mut self) {
+        if self.switch_guard.is_some()
+            && let Err(error) = self.recovery.backend.set_keyboard_capture(false)
+        {
+            tracing::warn!(error = %error, "关闭本机键盘监听失败");
+        }
     }
 }
 
@@ -659,8 +713,13 @@ pub(super) async fn run_sender_with_activity(
 ) -> Result<()> {
     let local_platform = InputPlatform::current();
     let mut key_mapper = KeyMapper::new(&options.key_mapping, local_platform, remote_platform)?;
-    let mut control =
-        SenderControl::new(platform, local_layout.clone(), source_edge, signals.clone());
+    let mut control = SenderControl::new(
+        platform,
+        local_layout.clone(),
+        source_edge,
+        signals.clone(),
+        options.block_switch_on_press,
+    )?;
     let mut last_heartbeat = Instant::now();
     let mut motion_tick = time::interval(MOTION_INTERVAL);
     motion_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -697,15 +756,10 @@ pub(super) async fn run_sender_with_activity(
                         if control.active
                             && remote_generation == control.generation =>
                     {
-                            if options.block_switch_on_press && !control.local_pressed.is_empty() {
+                            if options.block_switch_on_press {
+                                // 等本轮本机可靠事件与运动采样处理完毕再判断, 不抢在按键前批准返回.
                                 control.pending_return_request =
                                     Some((control.generation, edge_position));
-                                let pressed = control.local_pressed.describe();
-                                tracing::info!(
-                                    generation = control.generation,
-                                    pressed,
-                                    "对端请求返回但本机按键/鼠标处于按下状态, 等待松开"
-                                );
                             } else {
                                 sender_return_now(
                                     tx,
@@ -785,9 +839,13 @@ pub(super) async fn run_sender_with_activity(
                         tracing::info!(generation = control.generation, "用户请求重置输入流连接");
                         return Err(InputResetRequested.into());
                     }
-                    NativeEvent::Key { usage, modifiers: _, down, repeat } if control.active => {
+                    NativeEvent::Key { usage, modifiers: _, down, repeat }
+                        if control.active || options.block_switch_on_press => {
                         control.local_pressed.key(usage, down, repeat);
-                        if let Some(mapped) = key_mapper.map_key(usage, down, repeat) {
+                        control.update_switch_pressed(down && !repeat);
+                        if control.active
+                            && let Some(mapped) = key_mapper.map_key(usage, down, repeat)
+                        {
                             enqueue_message(tx, InputMessage::Key {
                                 generation: control.generation,
                                 usage: mapped.usage,
@@ -796,29 +854,16 @@ pub(super) async fn run_sender_with_activity(
                                 repeat: mapped.repeat,
                             })?;
                         }
-                        finish_pending_sender_return(
-                            tx,
-                            platform,
-                            &local_layout,
-                            source_edge,
-                            &mut control,
-                        )?;
                     }
                     NativeEvent::Button { button, down } => {
                         control.local_pressed.button(button, down);
+                        control.update_switch_pressed(down);
                         if control.active {
                             enqueue_message(tx, InputMessage::Button {
                                 generation: control.generation,
                                 button,
                                 down,
                             })?;
-                            finish_pending_sender_return(
-                                tx,
-                                platform,
-                                &local_layout,
-                                source_edge,
-                                &mut control,
-                            )?;
                         }
                     }
                     NativeEvent::Wheel { x, y, source, pixels } if control.active => {
@@ -878,6 +923,18 @@ pub(super) async fn run_sender_with_activity(
                     continue;
                 }
                 let sample = platform.motion.take();
+                if let Some(guard) = &mut control.switch_guard {
+                    guard.poll(Instant::now(), sample.updated);
+                }
+                if control.pending_return_request.is_some() {
+                    finish_pending_sender_return(
+                        tx,
+                        platform,
+                        &local_layout,
+                        source_edge,
+                        &mut control,
+                    )?;
+                }
                 if control.active {
                     if sample.dx == 0 && sample.dy == 0 {
                         continue;
@@ -942,21 +999,15 @@ pub(super) async fn run_sender_with_activity(
                             platform.backend.snapshot()
                         };
                         if options.block_switch_on_press {
-                            let mut refreshed = PressedState::from_snapshot(&snapshot);
-                            for button in control.local_pressed.buttons.iter().copied() {
-                                if button > 3 {
-                                    refreshed.buttons.insert(button);
-                                }
-                            }
-                            control.local_pressed = refreshed;
-                            let blocked = !control.local_pressed.is_empty();
+                            control.update_snapshot(&snapshot);
+                            let blocked = !control.can_switch();
                             if blocked && !press_blocked {
-                                let pressed = describe_pressed(&snapshot.usages, &snapshot.buttons);
+                                let pressed = control.local_pressed.describe();
                                 tracing::info!(
                                     point = ?point,
                                     edge = ?source_edge,
                                     pressed,
-                                    "边缘已就绪但按键/鼠标处于按下状态, 等待松开后切换"
+                                    "当前鼠标轨迹禁止切换, 需停止并完成冷却"
                                 );
                             }
                             press_blocked = blocked;
@@ -1026,27 +1077,7 @@ pub(super) async fn run_sender_with_activity(
                 if !options.block_switch_on_press {
                     continue;
                 }
-                match platform.backend.refresh_pressed_state() {
-                    Ok(snapshot) => {
-                        let mut refreshed = PressedState::from_snapshot(&snapshot);
-                        for button in control.local_pressed.buttons.iter().copied() {
-                            if button > 3 {
-                                refreshed.buttons.insert(button);
-                            }
-                        }
-                        control.local_pressed = refreshed;
-                        finish_pending_sender_return(
-                            tx,
-                            platform,
-                            &local_layout,
-                            source_edge,
-                            &mut control,
-                        )?;
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = %error, "刷新本机按键状态失败, 保留事件累计状态");
-                    }
-                }
+                control.refresh_pressed(platform);
             }
         }
     }
@@ -1159,8 +1190,11 @@ fn finish_pending_sender_return(
     edge: ScreenEdge,
     control: &mut SenderControl,
 ) -> Result<()> {
-    if control.local_pressed.is_empty()
-        && let Some((_, edge_position)) = control.pending_return_request
+    // 被阻断的边缘请求不留到冷却结束后自动执行, 避免光标早已移开却突然返回.
+    if let Some((generation, edge_position)) = control.pending_return_request.take()
+        && control.active
+        && generation == control.generation
+        && control.can_switch()
     {
         sender_return_now(tx, platform, layout, edge, edge_position, control)?;
     }
@@ -1651,6 +1685,7 @@ mod tests {
     #[derive(Default)]
     struct FakeBackend {
         capture: Mutex<bool>,
+        keyboard_capture: AtomicBool,
         warped: Mutex<Option<Point>>,
         warp_fail: AtomicBool,
         recovery_actions: Mutex<Vec<&'static str>>,
@@ -1692,6 +1727,11 @@ mod tests {
         fn set_capture(&self, active: bool) -> Result<()> {
             *self.capture.lock().unwrap() = active;
             self.recovery_actions.lock().unwrap().push("capture");
+            Ok(())
+        }
+
+        fn set_keyboard_capture(&self, active: bool) -> Result<()> {
+            self.keyboard_capture.store(active, Ordering::Release);
             Ok(())
         }
 
@@ -1953,75 +1993,139 @@ mod tests {
         assert!(!*backend.capture.lock().unwrap());
     }
 
-    #[tokio::test]
-    async fn sender_blocks_activation_while_pressed_when_option_enabled() {
-        let backend = Arc::new(FakeBackend::default());
-        *backend.pressed.lock().unwrap() = Some(KeySnapshot {
-            usages: Vec::new(),
-            modifiers: ModifierMask::default(),
-            buttons: vec![1],
-        });
-        let layout = backend.layout().unwrap();
-        let motion = Arc::new(MotionAccumulator::default());
-        let (_events_tx, events) = mpsc::channel(1);
-        let mut platform = PlatformHandle {
-            backend: Arc::clone(&backend) as Arc<dyn InputBackend>,
-            events,
-            motion: Arc::clone(&motion),
-            overflowed: Arc::new(AtomicBool::new(false)),
-            failed: Arc::new(AtomicBool::new(false)),
+    struct SwitchTestSender {
+        backend: Arc<FakeBackend>,
+        motion: Arc<MotionAccumulator>,
+        events: mpsc::Sender<NativeEvent>,
+        incoming: mpsc::Sender<Result<InputMessage>>,
+        messages: mpsc::Receiver<InputMessage>,
+        task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl SwitchTestSender {
+        fn start(block_switch_on_press: bool) -> Self {
+            let backend = Arc::new(FakeBackend::default());
+            let layout = backend.layout().unwrap();
+            let motion = Arc::new(MotionAccumulator::default());
+            let (events_tx, events) = mpsc::channel(8);
+            let mut platform = PlatformHandle {
+                backend: Arc::clone(&backend) as Arc<dyn InputBackend>,
+                events,
+                motion: Arc::clone(&motion),
+                overflowed: Arc::new(AtomicBool::new(false)),
+                failed: Arc::new(AtomicBool::new(false)),
+            };
+            let (incoming_tx, mut incoming) = mpsc::channel(8);
+            let (outgoing, messages) = mpsc::channel(64);
+            let mut options = test_input_options(ScreenEdge::Left);
+            options.block_switch_on_press = block_switch_on_press;
+            let task = tokio::spawn(async move {
+                run_sender(
+                    &mut incoming,
+                    &outgoing,
+                    &mut platform,
+                    layout,
+                    ScreenEdge::Left,
+                    InputPlatform::current(),
+                    &options,
+                )
+                .await
+            });
+            Self { backend, motion, events: events_tx, incoming: incoming_tx, messages, task }
+        }
+
+        async fn tick(&self, moved: bool) {
+            if moved {
+                self.motion.add_at(-2, 0, Point { x: 0, y: 50 });
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+            assert!(!self.task.is_finished(), "发送端不应提前退出");
+        }
+
+        async fn stop_motion(&self) {
+            tokio::time::advance(Duration::from_millis(60)).await;
+            tokio::task::yield_now().await;
+        }
+
+        fn drain(&mut self) -> Vec<InputMessage> {
+            let mut messages = Vec::new();
+            while let Ok(message) = self.messages.try_recv() {
+                messages.push(message);
+            }
+            messages
+        }
+
+        fn assert_no_switch(&mut self) {
+            assert!(self.drain().iter().all(|message| !matches!(
+                message,
+                InputMessage::Activate { .. } | InputMessage::Return { .. }
+            )));
+        }
+
+        async fn request_return(&self) {
+            self.incoming.send(Ok(InputMessage::ReturnRequest {
+                generation: 1,
+                edge_position: 0.5,
+            })).await.unwrap();
+        }
+
+        async fn shutdown(self) {
+            self.task.abort();
+            let _ = self.task.await;
+            assert!(!self.backend.keyboard_capture.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sender_blocks_the_whole_trajectory_after_a_short_key_or_button_press() {
+        let key = |down| NativeEvent::Key {
+            usage: 0x04, modifiers: ModifierMask::default(), down, repeat: false,
         };
-        let (_incoming_tx, mut incoming) = mpsc::channel(1);
-        let (outgoing, mut messages) = mpsc::channel(8);
-        let mut input_options = test_input_options(ScreenEdge::Right);
-        input_options.block_switch_on_press = true;
-        motion.add_at(4, 0, Point { x: 97, y: 50 });
+        for (down, up) in [
+            (key(true), key(false)),
+            (NativeEvent::Button { button: 1, down: true }, NativeEvent::Button { button: 1, down: false }),
+        ] {
+            let mut sender = SwitchTestSender::start(true);
+            // 按键发生在屏幕内部, 且按下和松开都在下一次快照轮询前完成.
+            sender.motion.add_at(1, 0, Point { x: 50, y: 50 });
+            sender.tick(false).await;
+            assert!(sender.backend.keyboard_capture.load(Ordering::Acquire));
+            sender.events.send(down).await.unwrap();
+            sender.events.send(up).await.unwrap();
+            for _ in 0..50 {
+                sender.tick(true).await;
+                sender.assert_no_switch();
+            }
+            assert!(!*sender.backend.capture.lock().unwrap());
 
-        let task = tokio::spawn(async move {
-            run_sender(
-                &mut incoming,
-                &outgoing,
-                &mut platform,
-                layout.clone(),
-                ScreenEdge::Right,
-                InputPlatform::current(),
-                &input_options,
-            )
-            .await
+            // 先停止一次才开始冷却. 恢复连续移动不延长这次冷却.
+            sender.stop_motion().await;
+            for _ in 0..29 {
+                sender.tick(true).await;
+                sender.assert_no_switch();
+            }
+            sender.tick(true).await;
+            assert!(sender.drain().iter().any(|message| matches!(message, InputMessage::Activate { .. })));
+            assert!(*sender.backend.capture.lock().unwrap());
+            sender.shutdown().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sender_preserves_pressed_activation_when_switch_guard_is_disabled() {
+        let mut sender = SwitchTestSender::start(false);
+        *sender.backend.pressed.lock().unwrap() = Some(KeySnapshot {
+            usages: vec![0x04], modifiers: ModifierMask::default(), buttons: vec![1],
         });
-
-        // 按住鼠标按钮到达边缘: 不应激活.
-        let blocked = timeout(Duration::from_millis(200), async {
-            loop {
-                let message = messages.recv().await.expect("sender 不应提前停止");
-                assert!(
-                    !matches!(message, InputMessage::Activate { .. }),
-                    "按住状态下不应激活"
-                );
-            }
-        })
-        .await;
-        assert!(blocked.is_err(), "按住状态下不应激活");
-        assert!(!*backend.capture.lock().unwrap());
-
-        // 松开后继续运动: 应正常激活.
-        *backend.pressed.lock().unwrap() = None;
-        motion.add_at(2, 0, Point { x: 99, y: 50 });
-        let edge_position = timeout(Duration::from_secs(1), async {
-            loop {
-                if let InputMessage::Activate { edge_position, .. } =
-                    messages.recv().await.expect("sender 不应提前停止")
-                {
-                    break edge_position;
-                }
-            }
-        })
-        .await
-        .expect("松开后应正常激活");
-        assert_eq!(edge_position, 0.5);
-        assert!(*backend.capture.lock().unwrap());
-        task.abort();
-        let _ = task.await;
+        sender.events.send(NativeEvent::Button { button: 1, down: true }).await.unwrap();
+        sender.tick(true).await;
+        assert!(sender.drain().iter().any(|message| matches!(
+            message,
+            InputMessage::Activate { pressed, .. } if pressed.buttons == vec![1]
+        )));
+        assert!(!sender.backend.keyboard_capture.load(Ordering::Acquire));
+        sender.shutdown().await;
     }
 
     #[tokio::test]
@@ -2922,124 +3026,46 @@ mod tests {
         let _ = task.await;
     }
 
-    #[tokio::test]
-    async fn sender_blocks_return_until_local_release_when_option_enabled() {
-        let backend = Arc::new(FakeBackend::default());
-        let layout = backend.layout().unwrap();
-        let motion = Arc::new(MotionAccumulator::default());
-        let (events_tx, events) = mpsc::channel(8);
-        let mut platform = PlatformHandle {
-            backend: Arc::clone(&backend) as Arc<dyn InputBackend>,
-            events,
-            motion: Arc::clone(&motion),
-            overflowed: Arc::new(AtomicBool::new(false)),
-            failed: Arc::new(AtomicBool::new(false)),
-        };
-        let (incoming_tx, mut incoming) = mpsc::channel(8);
-        let (outgoing, mut messages) = mpsc::channel(16);
-        motion.add_at(4, 0, Point { x: 97, y: 50 });
-        let mut input_options = test_input_options(ScreenEdge::Right);
-        input_options.block_switch_on_press = true;
+    #[tokio::test(start_paused = true)]
+    async fn sender_return_requires_stop_and_cooldown_and_discards_blocked_requests() {
+        let mut sender = SwitchTestSender::start(true);
+        sender.tick(true).await;
+        assert!(sender.drain().iter().any(|message| matches!(message, InputMessage::Activate { generation: 1, .. })));
 
-        let task = tokio::spawn(async move {
-            run_sender(
-                &mut incoming,
-                &outgoing,
-                &mut platform,
-                layout.clone(),
-                ScreenEdge::Right,
-                InputPlatform::current(),
-                &input_options,
-            )
-            .await
+        *sender.backend.pressed.lock().unwrap() = Some(KeySnapshot {
+            usages: Vec::new(), modifiers: ModifierMask::default(), buttons: vec![1],
         });
+        sender.events.send(NativeEvent::Button { button: 1, down: true }).await.unwrap();
+        for _ in 0..40 {
+            sender.request_return().await;
+            sender.tick(true).await;
+            sender.assert_no_switch();
+        }
 
-        // 快照为空, 允许激活.
-        timeout(Duration::from_secs(1), async {
-            loop {
-                if let InputMessage::Activate { generation, .. } =
-                    messages.recv().await.expect("sender 不应提前停止")
-                {
-                    assert_eq!(generation, 1);
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("sender 应激活");
+        // 松开后仍沿同一轨迹移动, 即使多次请求返回也不能获准.
+        *sender.backend.pressed.lock().unwrap() = None;
+        sender.events.send(NativeEvent::Button { button: 1, down: false }).await.unwrap();
+        for _ in 0..40 {
+            sender.request_return().await;
+            sender.tick(true).await;
+            sender.assert_no_switch();
+        }
+        sender.stop_motion().await;
+        for _ in 0..29 {
+            sender.request_return().await;
+            sender.tick(true).await;
+            sender.assert_no_switch();
+        }
 
-        // 本机按下按钮, 对端请求返回: 应被拦截.
-        *backend.pressed.lock().unwrap() = Some(KeySnapshot {
-            usages: Vec::new(),
-            modifiers: ModifierMask::default(),
-            buttons: vec![1],
-        });
-        events_tx
-            .send(NativeEvent::Button {
-                button: 1,
-                down: true,
-            })
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(1), async {
-            loop {
-                if let InputMessage::Button {
-                    button: 1,
-                    down: true,
-                    ..
-                } = messages.recv().await.expect("sender 不应提前停止")
-                {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("sender 应转发本机按钮按下");
-        incoming_tx
-            .send(Ok(InputMessage::ReturnRequest {
-                generation: 1,
-                edge_position: 0.5,
-            }))
-            .await
-            .unwrap();
-        let blocked = timeout(Duration::from_millis(300), async {
-            loop {
-                match messages.recv().await {
-                    Some(InputMessage::Return { .. }) => panic!("按住状态下不应批准返回"),
-                    Some(_) => {}
-                    None => panic!("sender 不应提前停止"),
-                }
-            }
-        })
-        .await;
-        assert!(blocked.is_err(), "按住状态下不应批准返回");
-        assert!(*backend.capture.lock().unwrap());
-
-        // 松开按钮: 应批准返回并恢复本机.
-        *backend.pressed.lock().unwrap() = None;
-        events_tx
-            .send(NativeEvent::Button {
-                button: 1,
-                down: false,
-            })
-            .await
-            .unwrap();
-        let edge_position = timeout(Duration::from_secs(1), async {
-            loop {
-                if let InputMessage::Return { edge_position, .. } =
-                    messages.recv().await.expect("sender 不应提前停止")
-                {
-                    break edge_position;
-                }
-            }
-        })
-        .await
-        .expect("松开后应批准返回");
-        assert_eq!(edge_position, 0.5);
-        assert!(!*backend.capture.lock().unwrap());
-
-        task.abort();
-        let _ = task.await;
+        // 冷却结束不会执行之前被阻断的请求, 必须有新的边缘请求.
+        sender.tick(true).await;
+        sender.assert_no_switch();
+        assert!(*sender.backend.capture.lock().unwrap());
+        sender.request_return().await;
+        sender.tick(true).await;
+        assert!(sender.drain().iter().any(|message| matches!(message, InputMessage::Return { generation: 1, .. })));
+        assert!(!*sender.backend.capture.lock().unwrap());
+        sender.shutdown().await;
     }
 
     #[tokio::test]

@@ -122,6 +122,9 @@ pub fn foreground_cursor_captured() -> bool {
 pub struct MotionAccumulator {
     dx: AtomicI32,
     dy: AtomicI32,
+    updated: AtomicBool,
+    #[cfg(any(windows, test, all(target_os = "macos", feature = "input-screen-mock")))]
+    observed_updated: AtomicBool,
     #[cfg(any(windows, test, all(target_os = "macos", feature = "input-screen-mock")))]
     observed_dx: AtomicI32,
     #[cfg(any(windows, test, all(target_os = "macos", feature = "input-screen-mock")))]
@@ -138,10 +141,13 @@ impl MotionAccumulator {
     pub fn add(&self, dx: i32, dy: i32) {
         self.dx.fetch_add(dx, Ordering::Relaxed);
         self.dy.fetch_add(dy, Ordering::Relaxed);
+        // 往返移动可能合并为零位移, 仍须保留运动发生过的事实.
+        self.updated.store(true, Ordering::Release);
         #[cfg(any(windows, test, all(target_os = "macos", feature = "input-screen-mock")))]
         {
             self.observed_dx.fetch_add(dx, Ordering::Relaxed);
             self.observed_dy.fetch_add(dy, Ordering::Relaxed);
+            self.observed_updated.store(true, Ordering::Release);
         }
     }
 
@@ -157,6 +163,7 @@ impl MotionAccumulator {
     }
 
     pub fn take(&self) -> MotionSample {
+        let updated = self.updated.swap(false, Ordering::AcqRel);
         let dx = self.dx.swap(0, Ordering::Relaxed);
         let dy = self.dy.swap(0, Ordering::Relaxed);
         let position_updated = self.position_updated.swap(false, Ordering::AcqRel);
@@ -169,21 +176,26 @@ impl MotionAccumulator {
             dy,
             position,
             position_updated,
+            updated: updated || dx != 0 || dy != 0 || position_updated,
         }
     }
 
     #[cfg(any(windows, test, all(target_os = "macos", feature = "input-screen-mock")))]
     pub fn take_observed(&self) -> MotionSample {
+        let updated = self.observed_updated.swap(false, Ordering::AcqRel);
+        let dx = self.observed_dx.swap(0, Ordering::Relaxed);
+        let dy = self.observed_dy.swap(0, Ordering::Relaxed);
         let position_updated = self.observed_position_updated.swap(false, Ordering::AcqRel);
         let position = self
             .position_valid
             .load(Ordering::Acquire)
             .then(|| unpack_point(self.position.load(Ordering::Relaxed)));
         MotionSample {
-            dx: self.observed_dx.swap(0, Ordering::Relaxed),
-            dy: self.observed_dy.swap(0, Ordering::Relaxed),
+            dx,
+            dy,
             position,
             position_updated,
+            updated: updated || dx != 0 || dy != 0 || position_updated,
         }
     }
 }
@@ -194,6 +206,7 @@ pub struct MotionSample {
     pub dy: i32,
     pub position: Option<Point>,
     pub position_updated: bool,
+    pub updated: bool,
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -301,6 +314,19 @@ pub fn ensure_permissions(mode: InputMode) -> Result<()> {
 mod tests {
     use super::MotionAccumulator;
     use crate::input::Point;
+
+    #[test]
+    fn opposite_motion_remains_activity_even_with_zero_net_delta() {
+        let motion = MotionAccumulator::default();
+        motion.add(4, -2);
+        motion.add(-4, 2);
+        let sample = motion.take();
+        assert_eq!((sample.dx, sample.dy), (0, 0));
+        assert!(sample.updated);
+        assert!(!motion.take().updated);
+        assert!(motion.take_observed().updated);
+        assert!(!motion.take_observed().updated);
+    }
 
     #[test]
     fn motion_sample_keeps_latest_position_and_accumulated_delta() {

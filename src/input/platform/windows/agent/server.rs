@@ -533,6 +533,10 @@ async fn handle_agent_request(
             agent_backend(runtime)?.set_capture(active)?;
             Ok(AgentResponse::Ok)
         }
+        AgentRequest::SetKeyboardCapture(active) => {
+            agent_backend(runtime)?.set_keyboard_capture(active)?;
+            Ok(AgentResponse::Ok)
+        }
         AgentRequest::WarpCursor(point) => {
             agent_backend(runtime)?.warp_cursor(point)?;
             Ok(AgentResponse::Ok)
@@ -606,7 +610,7 @@ fn start_native_runtime(
                 }
                 _ = motion_tick.tick(), if send_motion => {
                     let sample = motion.take_observed();
-                    if sample.dx != 0 || sample.dy != 0 || sample.position_updated {
+                    if sample.updated {
                         outgoing.store_motion(AgentMotion {
                             dx: sample.dx,
                             dy: sample.dy,

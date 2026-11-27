@@ -49,6 +49,7 @@ pub(super) enum AgentRequest {
         y: i32,
     },
     ReleaseAll,
+    SetKeyboardCapture(bool),
 }
 
 impl AgentRequest {
@@ -69,6 +70,7 @@ impl AgentRequest {
             Self::InjectWheel { .. } => "InjectWheel",
             Self::InjectPreciseWheel { .. } => "InjectPreciseWheel",
             Self::ReleaseAll => "ReleaseAll",
+            Self::SetKeyboardCapture(_) => "SetKeyboardCapture",
         }
     }
 
