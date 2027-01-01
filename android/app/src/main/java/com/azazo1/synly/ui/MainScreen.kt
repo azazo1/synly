@@ -107,7 +107,7 @@ private fun ConnectionProgress(ui: SynlyUiState, onCancel: () -> Unit) {
             .padding(horizontal = 20.dp, vertical = 32.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(ui.targetLabel.orEmpty(), style = MaterialTheme.typography.headlineMedium)
+        ui.targetLabel?.let { Text(it, style = MaterialTheme.typography.headlineMedium) }
         LinearProgressIndicator(Modifier.fillMaxWidth())
         Text(when (ui.state) {
             FfiClientState.PAIRING -> "等待电脑确认配对"
@@ -138,7 +138,7 @@ private fun ConnectedDevice(ui: SynlyUiState, onSwitch: () -> Unit, onDisconnect
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(ui.connectedDevice ?: ui.targetLabel.orEmpty(), style = MaterialTheme.typography.headlineMedium)
+                ui.targetLabel?.let { Text(it, style = MaterialTheme.typography.headlineMedium) }
                 val connection = if (SynlyEngine.usesRelay()) "已通过中转连接" else "已直连"
                 val status = when {
                     ui.canSend && ui.canReceive -> "$connection, 可发送和接收"

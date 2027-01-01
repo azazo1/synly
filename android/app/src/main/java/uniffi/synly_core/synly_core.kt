@@ -2281,6 +2281,15 @@ sealed class FfiClientEvent {
         companion object
     }
     
+    data class DirectSocketConnected(
+        val `endpoint`: kotlin.String) : FfiClientEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
 
     
 
@@ -2334,6 +2343,9 @@ public object FfiConverterTypeFfiClientEvent : FfiConverterRustBuffer<FfiClientE
                 )
             8 -> FfiClientEvent.TrustEstablished(
                 FfiConverterTypeFfiDeviceIdentity.read(buf),
+                )
+            9 -> FfiClientEvent.DirectSocketConnected(
+                FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -2410,6 +2422,13 @@ public object FfiConverterTypeFfiClientEvent : FfiConverterRustBuffer<FfiClientE
                 + FfiConverterTypeFfiDeviceIdentity.allocationSize(value.`device`)
             )
         }
+        is FfiClientEvent.DirectSocketConnected -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`endpoint`)
+            )
+        }
     }
 
     override fun write(value: FfiClientEvent, buf: ByteBuffer) {
@@ -2466,6 +2485,11 @@ public object FfiConverterTypeFfiClientEvent : FfiConverterRustBuffer<FfiClientE
             is FfiClientEvent.TrustEstablished -> {
                 buf.putInt(8)
                 FfiConverterTypeFfiDeviceIdentity.write(value.`device`, buf)
+                Unit
+            }
+            is FfiClientEvent.DirectSocketConnected -> {
+                buf.putInt(9)
+                FfiConverterString.write(value.`endpoint`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

@@ -20,6 +20,7 @@ import com.azazo1.synly.core.SettingsStore
 import com.azazo1.synly.core.SynlyEngine
 import com.azazo1.synly.core.SynlyTarget
 import com.azazo1.synly.core.parseLanAddress
+import com.azazo1.synly.core.toTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.synly_core.FfiDiscoveredPeer
@@ -40,7 +41,7 @@ internal fun DevicePicker(
     val active = settings.lastTarget?.takeIf { switching }
     val recent = remember(settings) {
         settings.recentTargets.filterNot { switching && it == settings.lastTarget }
-            .associateWith { SynlyEngine.targetLabel(context, it) }
+            .associateWith { SynlyEngine.targetName(context, it).orEmpty() }
     }
     var peers by remember { mutableStateOf<List<FfiDiscoveredPeer>>(emptyList()) }
     var attempt by remember { mutableIntStateOf(0) }
@@ -96,9 +97,9 @@ internal fun DevicePicker(
         if (recent.isNotEmpty()) {
             item { Text("最近连接", Modifier.padding(top = 20.dp, bottom = 8.dp), style = MaterialTheme.typography.titleMedium) }
             recent.forEach { (target, label) ->
-                val live = liveTargets[target]
+                val live = liveTargets[target]?.toTarget(target.peerDeviceName)
                 item {
-                    DeviceRow(live?.deviceName ?: label, live?.target() ?: target, onConnect)
+                    DeviceRow(live ?: target, onConnect, name = live?.peerDeviceName ?: label)
                 }
             }
             item { HorizontalDivider() }
@@ -129,11 +130,11 @@ internal fun DevicePicker(
             }
         }
         items(others, key = { "${it.deviceId}:${it.port}" }) { peer ->
-            DeviceRow(peer.deviceName, peer.target(), onConnect)
+            DeviceRow(peer.toTarget(), onConnect)
         }
         if (relay != null) {
             items(relayHosts, key = { "relay:${it.deviceId}" }) { host ->
-                DeviceRow(host.deviceName, relay.host(host.deviceId), onConnect, host.compatible)
+                DeviceRow(relay.host(host.deviceId, host.deviceName), onConnect, compatible = host.compatible)
             }
         }
         item {
@@ -144,12 +145,15 @@ internal fun DevicePicker(
     if (manual) ManualAddressDialog(onDismiss = { manual = false }, onConnect = onConnect)
 }
 
-private fun FfiDiscoveredPeer.target() = SynlyTarget(addresses, port.toInt(), deviceId)
-
 @Composable
-private fun DeviceRow(name: String, target: SynlyTarget, onConnect: (SynlyTarget) -> Unit, compatible: Boolean = true) {
-    val endpoint = if (target.relay != null) "中转 / ${target.peerDeviceId?.take(8)}"
-        else "直连 / ${target.addresses.first()}:${target.port}"
+private fun DeviceRow(
+    target: SynlyTarget,
+    onConnect: (SynlyTarget) -> Unit,
+    name: String = target.peerDeviceName.orEmpty(),
+    compatible: Boolean = true,
+) {
+    val transport = if (target.relay != null) "中转" else "直连"
+    val detail = target.peerDeviceId?.let { "$transport / ${it.take(8)}" } ?: "$transport / 端口 ${target.port}"
     Row(
         Modifier.fillMaxWidth().clickable(enabled = compatible, role = Role.Button, onClickLabel = "连接") { onConnect(target) }
             .heightIn(min = 68.dp).padding(vertical = 10.dp),
@@ -157,9 +161,9 @@ private fun DeviceRow(name: String, target: SynlyTarget, onConnect: (SynlyTarget
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(Modifier.weight(1f)) {
-            Text(name.ifBlank { endpoint }, style = MaterialTheme.typography.titleMedium)
-            if (name.isNotBlank() && name != endpoint) {
-                Text(endpoint, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(name.ifBlank { detail }, style = MaterialTheme.typography.titleMedium)
+            if (name.isNotBlank() && name != detail) {
+                Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         Text(if (compatible) "连接" else "版本不兼容", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)

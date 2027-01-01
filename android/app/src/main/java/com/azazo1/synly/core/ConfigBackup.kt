@@ -121,6 +121,7 @@ object ConfigBackup {
             .put("addresses", addresses)
             .put("port", target.port)
             .put("peer_device_id", target.peerDeviceId ?: JSONObject.NULL)
+            .put("peer_device_name", target.peerDeviceName)
     }
 
     private fun parseTarget(obj: JSONObject?): SynlyTarget? {
@@ -136,6 +137,7 @@ object ConfigBackup {
             addresses = parsedAddresses,
             port = port,
             peerDeviceId = obj.optString("peer_device_id").takeIf { !obj.isNull("peer_device_id") && it.isNotBlank() },
+            peerDeviceName = obj.optString("peer_device_name").takeIf { !obj.isNull("peer_device_name") && it.isNotBlank() },
         )
     }
 

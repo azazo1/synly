@@ -76,6 +76,8 @@ pub enum ClientState {
 #[derive(Clone, Debug)]
 pub enum ClientEvent {
     StateChanged(ClientState),
+    /// 直连 TCP 已建立, 对端身份仍待确认. 中转连接不报告服务器地址.
+    DirectSocketConnected(std::net::SocketAddr),
     PinRequired {
         request_id: String,
         bootstrap_short: String,
@@ -318,9 +320,8 @@ async fn connect_and_run(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     set_state(state, ClientState::Connecting);
-    listener.on_event(ClientEvent::StateChanged(ClientState::Connecting));
     if let Some(trusted) = trusted_device_for_target(config, target) {
-        let socket = dial(config, target).await?;
+        let socket = dial(config, target, listener.as_ref()).await?;
         match connect_trusted(config, socket, trusted, target.relay.as_ref()).await {
             Ok(session) => {
                 target.peer_device_id = Some(session.remote.device_id);
@@ -332,19 +333,29 @@ async fn connect_and_run(
         }
     }
 
-    let socket = dial(config, target).await?;
+    let socket = dial(config, target, listener.as_ref()).await?;
     let session =
         connect_bootstrap(config, socket, target, listener, commands, cancellation).await?;
     target.peer_device_id = Some(session.remote.device_id);
     run_session(config, listener, commands, state, session, cancellation).await
 }
 
-async fn dial(config: &ClientConfig, target: &mut ClientTarget) -> Result<SessionSocket> {
+async fn dial(
+    config: &ClientConfig,
+    target: &mut ClientTarget,
+    listener: &dyn ClientListener,
+) -> Result<SessionSocket> {
+    // 可信连接失败后也会重新拨号, 必须先撤下上一条连接的地址.
+    listener.on_event(ClientEvent::StateChanged(ClientState::Connecting));
     if let Some(relay) = &target.relay {
         return SessionSocket::join(relay, target.peer_device_id.context("未指定中转主机")?).await;
     }
     let socket = connect_with_rediscovery(config, target).await?.context("目标设备没有可用地址")?;
-    Ok(SessionSocket::direct(socket)?)
+    let socket = SessionSocket::direct(socket)?;
+    if let Some(address) = socket.direct {
+        listener.on_event(ClientEvent::DirectSocketConnected(address));
+    }
+    Ok(socket)
 }
 
 async fn connect_with_rediscovery(
@@ -1146,14 +1157,52 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await.unwrap().unwrap();
     }
 
-    fn lifecycle_client(listener: std::sync::Arc<dyn super::ClientListener>) -> super::ClientHandle {
-        let config = super::ClientConfig {
-            device: crate::identity::generate_device_config("退出测试".to_owned()).unwrap(),
+    fn test_client_config() -> super::ClientConfig {
+        super::ClientConfig {
+            device: crate::identity::generate_device_config("测试客户端".to_owned()).unwrap(),
             trusted_devices: Vec::new(), transfer_limits: crate::protocol::TransferLimits::default(),
             clipboard_mode: ClipboardMode::Both,
             instance_name: None, request_trust: false, discovery: None,
-        };
+        }
+    }
+
+    fn lifecycle_client(listener: std::sync::Arc<dyn super::ClientListener>) -> super::ClientHandle {
+        let config = test_client_config();
         super::start_client(config, super::ClientTarget { relay: None, addresses: Vec::new(), port: 0, peer_device_id: None }, listener).unwrap()
+    }
+
+    struct Listener(tokio::sync::mpsc::UnboundedSender<super::ClientEvent>);
+
+    impl super::ClientListener for Listener {
+        fn on_event(&self, event: super::ClientEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_dial_reports_the_winning_socket_before_pairing() {
+        let server = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let actual = server.local_addr().unwrap();
+        let mut target = super::ClientTarget {
+            relay: None,
+            addresses: vec![Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::LOCALHOST],
+            port: actual.port(),
+            peer_device_id: None,
+        };
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let socket = super::dial(&test_client_config(), &mut target, &Listener(tx)).await.unwrap();
+        assert_eq!(socket.direct, Some(actual));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            super::ClientEvent::StateChanged(super::ClientState::Connecting)
+        ));
+        let event = events.try_recv().unwrap();
+        assert!(matches!(event, super::ClientEvent::DirectSocketConnected(addr) if addr == actual));
+        #[cfg(feature = "uniffi")]
+        assert!(matches!(
+            crate::ffi::FfiClientEvent::from(event),
+            crate::ffi::FfiClientEvent::DirectSocketConnected { endpoint } if endpoint == actual.to_string()
+        ));
     }
 
     struct ExitListener {
@@ -1217,8 +1266,6 @@ mod tests {
             clipboard_mode: ClipboardMode::Both, instance_name: None, request_trust: true, discovery: None,
         };
         let mut client = make_config("客户端"); let server = make_config("服务端");
-        struct Listener(tokio::sync::mpsc::UnboundedSender<super::ClientEvent>);
-        impl super::ClientListener for Listener { fn on_event(&self, event: super::ClientEvent) { let _ = self.0.send(event); } }
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
         let listener: std::sync::Arc<dyn super::ClientListener> = std::sync::Arc::new(Listener(events_tx));
         let (commands_tx, mut commands_rx) = tokio::sync::mpsc::unbounded_channel();

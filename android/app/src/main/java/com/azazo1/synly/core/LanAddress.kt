@@ -1,11 +1,22 @@
 package com.azazo1.synly.core
 
+import uniffi.synly_core.FfiDiscoveredPeer
+
+internal fun FfiDiscoveredPeer.toTarget(cachedName: String? = null) = SynlyTarget(
+    addresses, port.toInt(), deviceId, peerDeviceName = deviceName.takeIf(String::isNotBlank) ?: cachedName,
+)
+
 data class SynlyTarget(
     val addresses: List<String>,
     val port: Int,
     val peerDeviceId: String? = null,
     val relay: RelayTarget? = null,
+    // 缓存的设备名仅供展示, 不参与设备身份验证.
+    val peerDeviceName: String? = null,
 ) {
+    internal fun displayName(trustedName: String?): String? =
+        trustedName?.takeIf(String::isNotBlank) ?: peerDeviceName?.takeIf(String::isNotBlank)
+
     // 设备列表可能来自上一次刷新. 直连始终独立, 中转只接受当前服务器发现的具体主机.
     internal fun selectableWith(profile: RelayTarget?): Boolean = if (relay == null) {
         addresses.isNotEmpty() && port in 1..65535
@@ -17,7 +28,8 @@ data class SynlyTarget(
 data class RelayTarget(val serverUrl: String, val bearerToken: String) {
     override fun toString() = "RelayTarget(已隐藏)"
 
-    fun host(deviceId: String) = SynlyTarget(emptyList(), 0, deviceId, this)
+    fun host(deviceId: String, deviceName: String? = null) =
+        SynlyTarget(emptyList(), 0, deviceId, this, deviceName?.takeIf(String::isNotBlank))
 
     fun validationError(): String? {
         val uri = runCatching { java.net.URI(serverUrl) }.getOrNull()

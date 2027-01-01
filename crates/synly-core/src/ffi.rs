@@ -406,6 +406,9 @@ pub enum FfiClientEvent {
     TrustEstablished {
         device: FfiDeviceIdentity,
     },
+    DirectSocketConnected {
+        endpoint: String,
+    },
 }
 
 impl From<client::ClientEvent> for FfiClientEvent {
@@ -413,6 +416,9 @@ impl From<client::ClientEvent> for FfiClientEvent {
         match event {
             client::ClientEvent::StateChanged(state) => Self::StateChanged {
                 state: state.into(),
+            },
+            client::ClientEvent::DirectSocketConnected(address) => Self::DirectSocketConnected {
+                endpoint: address.to_string(),
             },
             client::ClientEvent::PinRequired {
                 request_id,

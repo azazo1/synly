@@ -114,19 +114,10 @@ object SynlyEngine {
         retireClient()
         val generation = clientGeneration
         currentTarget = target
-        _uiState.update {
-            it.copy(
-                state = FfiClientState.CONNECTING,
-                connectedDevice = null,
-                lastMessage = null,
-                targetLabel = targetLabel(context, target),
-                pinRequest = null,
-                lastReceivedText = null,
-                lastReceivedImagePng = null,
-                canSend = false,
-                canReceive = false,
-            )
-        }
+        _uiState.value = SynlyUiState(
+            state = FfiClientState.CONNECTING,
+            targetName = targetName(context, target),
+        )
         // 切换目标时等旧会话彻底停止. 等待期间不持有引擎锁, 允许继续取消或改选.
         val barrier = stopping
         scope.launch {
@@ -160,7 +151,6 @@ object SynlyEngine {
 
     private fun startInternal(context: Context, target: SynlyTarget, generation: Long) {
         val settings = SettingsStore.load(context)
-        _uiState.update { it.copy(targetLabel = targetLabel(context, target)) }
         val identity = IdentityStore.getOrCreate(context)
         val trusted = TrustedDeviceStore.list(context)
         val config = FfiClientConfig(
@@ -182,7 +172,7 @@ object SynlyEngine {
         )
         runCatching {
             handle = startClient(config, ffiTarget, listener(generation))
-            SynlyLog.i(TAG, "客户端已启动: ${targetLabel(context, target)}")
+            SynlyLog.i(TAG, "客户端已启动: ${_uiState.value.targetName ?: "未知设备"}")
         }.onFailure { error ->
             retireClient()
             SynlyLog.e(TAG, "启动客户端失败", error)
@@ -226,19 +216,7 @@ object SynlyEngine {
     }
 
     private fun clearUiState() {
-        _uiState.update {
-            it.copy(
-                state = null,
-                connectedDevice = null,
-                targetLabel = null,
-                pinRequest = null,
-                lastMessage = null,
-                lastReceivedText = null,
-                lastReceivedImagePng = null,
-                canSend = false,
-                canReceive = false,
-            )
-        }
+        _uiState.value = SynlyUiState()
     }
 
     @Synchronized
@@ -323,30 +301,24 @@ object SynlyEngine {
         return currentTarget == target
     }
 
-    fun targetLabel(context: Context, target: SynlyTarget): String {
+    fun targetName(context: Context, target: SynlyTarget): String? {
         val trustedName = target.peerDeviceId
             ?.let { id ->
                 TrustedDeviceStore.list(context).firstOrNull { it.deviceId == id }?.deviceName
             }
-        if (target.relay != null) return trustedName ?: "中转主机 ${target.peerDeviceId?.take(8).orEmpty()}"
-        return trustedName ?: "${target.addresses.joinToString(", ")}:${target.port}"
+        return target.displayName(trustedName)
     }
 
-    private fun rememberConnectedAddress(
-        address: String?,
-        remotePort: Int?,
-        remoteDeviceId: String,
-    ) {
+    private fun rememberConnectedAddress(event: FfiClientEvent.Connected) {
         val context = SynlyApplication.instance ?: return
         val settings = SettingsStore.load(context)
         val target = settings.lastTarget ?: return
         if (target != currentTarget) return
         if (target.relay != null) return
+        val remoteDeviceId = event.remote.deviceId
         if (target.peerDeviceId != null && target.peerDeviceId != remoteDeviceId) return
-        val normalized = address?.trim()?.takeIf { it.isNotEmpty() }
-            ?: target.addresses.firstOrNull()
-            ?: return
-        val effectivePort = remotePort?.takeIf { it in 1..65535 } ?: target.port
+        val normalized = event.remoteAddress?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val effectivePort = event.remotePort?.toInt()?.takeIf { it in 1..65535 } ?: return
         val addresses = buildList {
             add(normalized)
             target.addresses.forEach { candidate ->
@@ -357,6 +329,7 @@ object SynlyEngine {
             addresses = addresses,
             port = effectivePort,
             peerDeviceId = remoteDeviceId,
+            peerDeviceName = event.remote.deviceName.takeIf(String::isNotBlank) ?: target.peerDeviceName,
         )
         val recentTargets = buildList {
             add(updatedTarget)
@@ -376,7 +349,11 @@ object SynlyEngine {
         if (handle == null && currentTarget == null) return
         when (event) {
             is FfiClientEvent.StateChanged -> {
-                _uiState.update { it.copy(state = event.state) }
+                _uiState.update { it.withConnectionState(event.state) }
+            }
+
+            is FfiClientEvent.DirectSocketConnected -> {
+                _uiState.update { it.copy(directEndpoint = event.endpoint) }
             }
 
             is FfiClientEvent.PinRequired -> {
@@ -394,12 +371,11 @@ object SynlyEngine {
             }
 
             is FfiClientEvent.Connected -> {
-                rememberConnectedAddress(event.remoteAddress, event.remotePort?.toInt(), event.remote.deviceId)
+                rememberConnectedAddress(event)
                 _uiState.update {
                     it.copy(
                         state = FfiClientState.CONNECTED,
-                        connectedDevice = event.remote.deviceName,
-                        targetLabel = event.remote.deviceName,
+                        targetName = event.remote.deviceName.takeIf(String::isNotBlank) ?: it.targetName,
                         pinRequest = null,
                         lastMessage = null,
                         canSend = event.clientToHost,
@@ -458,10 +434,8 @@ object SynlyEngine {
 
             is FfiClientEvent.Disconnected -> {
                 _uiState.update {
-                    it.copy(
-                        state = FfiClientState.RECONNECTING,
+                    it.withConnectionState(FfiClientState.RECONNECTING).copy(
                         lastMessage = event.message,
-                        connectedDevice = null,
                         pinRequest = null,
                         canSend = false,
                         canReceive = false,
