@@ -48,7 +48,7 @@ pub fn runtime_options_from_config(
 ) -> Result<RuntimeOptions> {
     let relay = config.active_relay();
     validate_runtime_config(&config.runtime, headless, relay.is_some())?;
-    let runtime = &config.runtime;
+    let runtime = config.session_runtime();
     let connection = runtime.connection.context("配置中缺少连接方式")?;
     if let Some(relay) = relay {
         relay.validate()?;
@@ -75,14 +75,11 @@ pub fn runtime_options_from_config(
         max_cache_bytes: config.clipboard.max_cache_bytes,
         cache_dir: config.clipboard_cache_dir()?,
     };
-    let mut capabilities = RuntimeCapabilities {
+    let capabilities = RuntimeCapabilities {
         clipboard_mode: runtime.clipboard_mode,
         audio_mode: runtime.audio_mode,
         input_mode: runtime.input.mode,
     };
-    if relay.is_some() {
-        capabilities = crate::host::SessionCapabilityProfile::ClipboardOnly.apply(capabilities);
-    }
     let instance_name = normalize_optional_text(&runtime.instance_name);
     let tuning = RuntimeTuning {
         notifications_enabled: config.notifications.enabled,
@@ -108,12 +105,7 @@ pub fn runtime_options_from_config(
         transfer_limits: config.transfer.to_limits()?,
         pairing: PairingRuntimeOptions {
             headless,
-            // 只覆盖运行时目标, 不用中转标记覆盖用户保存的直连设备.
-            peer_query: if relay.is_some() && connection == ConnectionPreference::Join {
-                Some("relay:".into())
-            } else {
-                normalize_optional_text(&runtime.peer_query)
-            },
+            peer_query: normalize_optional_text(&runtime.peer_query),
             port: runtime.port,
             pin,
             accept: runtime.accept,

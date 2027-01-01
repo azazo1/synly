@@ -439,7 +439,6 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 Text { text: "音频"; color: #555d59; width: 58px; vertical-alignment: center; }
                                 audio-box := ComboBox {
-                                    enabled: !root.relay-active;
                                     model: ["关闭", "发送", "接收"];
                                     current-index <=> root.audio-mode-index;
                                     selected(_) => { root.set-audio-mode(audio-box.current-index); }
@@ -448,7 +447,6 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 Text { text: "输入"; color: #555d59; width: 58px; vertical-alignment: center; }
                                 input-box := ComboBox {
-                                    enabled: !root.relay-active;
                                     model: ["关闭", "发送控制", "接受控制"];
                                     current-index <=> root.input-mode-index;
                                     selected(_) => { root.set-input-mode(input-box.current-index); }
@@ -457,7 +455,6 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 Text { text: "接收声道"; color: #555d59; width: 58px; vertical-alignment: center; }
                                 layout-box := ComboBox {
-                                    enabled: !root.relay-active;
                                     model: ["立体声", "5.1", "7.1"];
                                     current-index <=> root.audio-layout-index;
                                     selected(_) => { root.set-audio-layout(layout-box.current-index); }
@@ -578,7 +575,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             spacing: 6px;
                             Text { text: "控制方向"; color: #737b77; font-size: 11px; }
-                            ComboBox { model: ["关闭", "发送控制", "接受控制"]; current-index <=> root.input-mode-index; enabled: !root.relay-active; }
+                            ComboBox { model: ["关闭", "发送控制", "接受控制"]; current-index <=> root.input-mode-index; }
                             Text { text: "屏幕边缘"; color: #737b77; font-size: 11px; }
                             ComboBox { model: ["左侧", "右侧", "顶部", "底部"]; current-index <=> root.input-edge-index; }
                             Text { text: "重置输入流热键"; color: #737b77; font-size: 11px; }
@@ -698,8 +695,8 @@ export component AppWindow inherits Window {
                                 spacing: 6px;
                                 ComboBox { model: ["主机 (host)", "加入 (join)"]; current-index <=> root.connection-index; }
                                 LineEdit { text <=> root.instance-name; placeholder-text: "实例名"; }
-                                LineEdit { text <=> root.peer-query; placeholder-text: "直连目标设备"; enabled: !root.relay-enabled && root.connection-index == 1; }
-                                LineEdit { text <=> root.port-text; placeholder-text: "监听端口, 留空自动分配"; enabled: !root.relay-enabled && root.connection-index == 0; input-type: number; }
+                                LineEdit { text <=> root.peer-query; placeholder-text: "直连目标设备"; enabled: root.connection-index == 1; }
+                                LineEdit { text <=> root.port-text; placeholder-text: "监听端口, 留空自动分配"; enabled: root.connection-index == 0; input-type: number; }
                             }
                         }
                         Panel {
@@ -709,12 +706,12 @@ export component AppWindow inherits Window {
                                 spacing: 5px;
                                 LineEdit { text <=> root.device-name; placeholder-text: "设备名"; }
                                 HorizontalLayout {
-                                    CheckBox { text: "mDNS"; checked <=> root.mdns-enabled; enabled: !root.relay-enabled; }
-                                    CheckBox { text: "LND"; checked <=> root.lnd-enabled; enabled: !root.relay-enabled; }
+                                    CheckBox { text: "mDNS"; checked <=> root.mdns-enabled; }
+                                    CheckBox { text: "LND"; checked <=> root.lnd-enabled; }
                                 }
-                                LineEdit { text <=> root.lnd-server-url; placeholder-text: "LND 服务 URL"; enabled: root.lnd-enabled && !root.relay-enabled; }
-                                LineEdit { text <=> root.lnd-bearer-token; placeholder-text: "LND bearer token"; input-type: password; enabled: root.lnd-enabled && !root.relay-enabled; }
-                                LineEdit { text <=> root.lnd-discovery-domain; placeholder-text: "LND discovery domain, 可选"; enabled: root.lnd-enabled && !root.relay-enabled; }
+                                LineEdit { text <=> root.lnd-server-url; placeholder-text: "LND 服务 URL"; enabled: root.lnd-enabled; }
+                                LineEdit { text <=> root.lnd-bearer-token; placeholder-text: "LND bearer token"; input-type: password; enabled: root.lnd-enabled; }
+                                LineEdit { text <=> root.lnd-discovery-domain; placeholder-text: "LND discovery domain, 可选"; enabled: root.lnd-enabled; }
                             }
                         }
                     }
@@ -723,14 +720,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 0;
                         VerticalLayout {
                             spacing: 7px;
-                            HorizontalLayout {
-                                spacing: 12px;
-                                CheckBox { text: "启用中转"; checked <=> root.relay-enabled; }
-                                Text {
-                                    text: root.relay-enabled ? "只同步剪贴板和文件, 暂停局域网发现与直连." : "让不同网络的设备通过同一台服务器同步.";
-                                    color: #535c57; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap;
-                                }
-                            }
+                            CheckBox { text: "启用中转"; checked <=> root.relay-enabled; }
                             if root.relay-enabled: VerticalLayout {
                                 spacing: 6px;
                                 HorizontalLayout {

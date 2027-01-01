@@ -232,6 +232,23 @@ impl SynlyConfig {
         self.relay.as_ref().filter(|relay| relay.enabled).map(|relay| &relay.endpoint)
     }
 
+    /// 只在会话副本上屏蔽直连偏好, 保存和回填表单始终使用原始配置.
+    pub fn session_runtime(&self) -> RuntimeConfig {
+        let mut runtime = self.runtime.clone();
+        if self.active_relay().is_some() {
+            runtime.peer_query = if runtime.connection == Some(ConnectionPreference::Join) {
+                "relay:".into()
+            } else {
+                String::new()
+            };
+            runtime.port = None;
+            runtime.audio_mode = AudioMode::Off;
+            runtime.audio_layout = AudioLayout::Stereo;
+            runtime.input = InputConfig::default();
+        }
+        runtime
+    }
+
     pub fn load_or_create() -> Result<Self> {
         super::store::load_or_create()
     }

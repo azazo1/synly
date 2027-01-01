@@ -209,13 +209,15 @@ impl AppSupervisor {
                     return false;
                 }
                 let relay_changed = self.config.active_relay() != candidate.active_relay();
-                let discovery_changed = settings.discovery != self.snapshot.settings.discovery
+                let discovery_changed = (candidate.active_relay().is_none()
+                    && settings.discovery != self.snapshot.settings.discovery)
                     || self.config.active_relay().is_some() != candidate.active_relay().is_some();
                 let infrastructure_changed = settings.transfer != self.snapshot.settings.transfer
                     || relay_changed
                     || session_pin != self.session_pin;
+                let effective = candidate.session_runtime();
                 let reconnect = self.session.is_some()
-                    && (requires_reconnect(&self.snapshot.desired, &runtime)
+                    && (requires_reconnect(&self.config.session_runtime(), &effective)
                         || infrastructure_changed);
                 self.snapshot.desired = runtime.clone();
                 self.snapshot.settings = *settings;
@@ -244,12 +246,12 @@ impl AppSupervisor {
                     let capability_change = self.session.is_some()
                         && capability_fields_changed(
                             self.snapshot.applied.as_ref(),
-                            &self.snapshot.desired,
+                            &effective,
                         );
                     self.update_capabilities();
                     self.update_tuning();
                     if self.session.is_some() {
-                        let mut applied = self.snapshot.desired.clone();
+                        let mut applied = effective.clone();
                         if capability_change && let Some(previous) = self.snapshot.applied.as_ref()
                         {
                             applied.clipboard_mode = previous.clipboard_mode;
@@ -263,9 +265,9 @@ impl AppSupervisor {
                         self.snapshot.pending = (capability_change
                             || audio_layout_pending(
                                 self.snapshot.applied.as_ref(),
-                                &self.snapshot.desired,
+                                &effective,
                             ))
-                        .then(|| self.snapshot.desired.clone());
+                        .then_some(effective);
                     }
                     self.publish();
                 }
@@ -305,11 +307,7 @@ impl AppSupervisor {
                 self.snapshot.desired.audio_mode = mode;
                 self.config.runtime.audio_mode = mode;
                 self.save_settings();
-                if self.session.is_some() {
-                    self.snapshot.pending = Some(self.snapshot.desired.clone());
-                }
-                self.update_capabilities();
-                self.update_tuning();
+                self.apply_direct_mode_change();
                 self.publish();
             }
             AppCommand::SetAudioLayout(layout) => {
@@ -318,7 +316,9 @@ impl AppSupervisor {
                     self.snapshot.desired.audio_layout = layout;
                     self.config.runtime.audio_layout = layout;
                     self.save_settings();
-                    if connected {
+                    if self.config.active_relay().is_some() {
+                        self.publish();
+                    } else if connected {
                         // 布局属于连接建立时的协商参数, 无法在现有通道上热改,
                         // 因此变更后立刻安全重连, 让新布局当场生效.
                         tracing::info!(?layout, "音频接收布局变化, 安全重连后生效");
@@ -342,11 +342,7 @@ impl AppSupervisor {
                 self.snapshot.desired.input.mode = mode;
                 self.config.runtime.input.mode = mode;
                 self.save_settings();
-                if self.session.is_some() {
-                    self.snapshot.pending = Some(self.snapshot.desired.clone());
-                }
-                self.update_capabilities();
-                self.update_tuning();
+                self.apply_direct_mode_change();
                 self.publish();
             }
             AppCommand::Disconnect => self.stop_session().await,
@@ -647,10 +643,11 @@ impl AppSupervisor {
                         applied.input.mode = local.input_mode;
                     }
                     if acknowledged && local == self.current_capabilities() {
-                        self.snapshot.pending = audio_layout_pending(
-                            self.snapshot.applied.as_ref(),
-                            &self.snapshot.desired,
-                        )
+                        self.snapshot.pending = (self.config.active_relay().is_none()
+                            && audio_layout_pending(
+                                self.snapshot.applied.as_ref(),
+                                &self.snapshot.desired,
+                            ))
                         .then(|| self.snapshot.desired.clone());
                     }
                 }
@@ -798,7 +795,7 @@ impl AppSupervisor {
             ConnectionPreference::Host => AppLifecycle::Hosting,
             ConnectionPreference::Join => AppLifecycle::Connecting,
         };
-        self.snapshot.applied = Some(self.snapshot.desired.clone());
+        self.snapshot.applied = Some(self.config.session_runtime());
         self.snapshot.pending = None;
         self.snapshot.last_error = None;
         self.publish();
@@ -881,6 +878,14 @@ impl AppSupervisor {
             let _ = session
                 .commands
                 .send(RuntimeCommand::DisconnectPeer(device_id));
+        }
+    }
+
+    fn apply_direct_mode_change(&mut self) {
+        if self.session.is_some() && self.config.active_relay().is_none() {
+            self.snapshot.pending = Some(self.snapshot.desired.clone());
+            self.update_capabilities();
+            self.update_tuning();
         }
     }
 
@@ -1174,6 +1179,32 @@ mod tests {
         let mut peer = current.clone();
         peer.peer_query = "peer-b".to_string();
         assert!(requires_reconnect(&current, &peer));
+    }
+
+    #[test]
+    fn relay_ignores_direct_preferences_until_disabled() {
+        let mut config = test_config();
+        config.runtime.connection = Some(ConnectionPreference::Join);
+        config.relay = Some(crate::config::RelaySettings {
+            enabled: true,
+            endpoint: synly_core::relay::RelayConfig {
+                server_url: "https://example.com/synly".into(),
+                group: "home".into(),
+                bearer_token: "test-only-bearer-token".into(),
+            },
+        });
+        let before = config.session_runtime();
+        config.runtime.peer_query = "desk".into();
+        config.runtime.port = Some(4567);
+        config.runtime.audio_layout = crate::audio::AudioLayout::Surround51;
+        config.runtime.audio_mode = AudioMode::Receive;
+        config.runtime.input.mode = InputMode::Send;
+        let after = config.session_runtime();
+        assert!(!requires_reconnect(&before, &after));
+        assert!(!capability_fields_changed(Some(&before), &after));
+        assert!(!audio_layout_pending(Some(&before), &after));
+        config.relay.as_mut().unwrap().enabled = false;
+        assert_eq!(config.session_runtime(), config.runtime);
     }
 
     #[test]
