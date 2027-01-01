@@ -24,16 +24,14 @@ pub use platform::macos::permissions::{
 #[cfg(windows)]
 pub use platform::windows as windows_agent;
 
-pub use channel::{
-    InputChannelOffer, InputChannelRole, InputHostChannel, read_preamble as read_input_preamble,
-};
+pub use channel::{InputChannelOffer, InputChannelRole, InputHostChannel};
 pub use geometry::{DesktopLayout, DisplayRect, Point, ScreenEdge};
 pub use hotkey::{Hotkey, ModifierMask};
 pub use mapping::{InputPlatform, KeyMappingConfig, validate_key_mapping};
 pub use protocol::KeySnapshot;
 pub use runtime::{
-    CursorMode, InputResetRequested, InputRuntimeOptions, InputSessionContext, InputSessionSignals,
-    InputSocketConnection, InputSocketInbox, is_input_reset, run_input_session,
+    CursorMode, InputConnectionState, InputResetRequested, InputRuntimeOptions, InputSessionContext, InputSessionSignals,
+    is_input_reset, run_input_session,
     run_input_session_with_gate,
 };
 pub use synly_core::input::InputMode;

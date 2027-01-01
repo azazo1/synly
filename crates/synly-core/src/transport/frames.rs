@@ -2,10 +2,12 @@
 
 use crate::protocol::{Frame, FrameReader, FrameWriter, TransferLimits, frame_size_limit_message};
 use super::stream::ByteStream;
+use super::auxiliary::ClipboardLink;
 use anyhow::Result;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use std::time::Duration;
 
 struct QueuedFrame { frame: Frame, receipt: Option<oneshot::Sender<Result<()>>> }
 #[derive(Clone)]
@@ -47,13 +49,14 @@ impl FrameInbox {
     }
 }
 /// 持有所有任务, 错误和取消时不会留下独立读写任务.
-pub struct FrameIoGuard { readers: Vec<JoinHandle<()>>, writers: Vec<JoinHandle<Result<()>>> }
+pub struct FrameIoGuard { readers: Vec<JoinHandle<()>>, writers: Vec<JoinHandle<Result<()>>>, clipboard: watch::Receiver<bool> }
 impl Drop for FrameIoGuard {
     fn drop(&mut self) { for task in &self.readers { task.abort(); } for task in &self.writers { task.abort(); } }
 }
 struct WriterWaitGuard(Vec<tokio::task::AbortHandle>);
 impl Drop for WriterWaitGuard { fn drop(&mut self) { for task in &self.0 { task.abort(); } } }
 impl FrameIoGuard {
+    pub fn clipboard_status(&self) -> watch::Receiver<bool> { self.clipboard.clone() }
     /// 退出时只有限等待控制消息冲刷.
     pub async fn finish(mut self) -> Result<()> {
         for task in &self.readers { task.abort(); }
@@ -64,6 +67,82 @@ impl FrameIoGuard {
             Result::<()>::Ok(())
         }).await;
         match result { Ok(result) => result, Err(_) => Ok(()) }
+    }
+}
+
+/// 控制连接只处理控制帧. 剪贴板的建连, 重连和读写归同一个会话守卫管理.
+pub fn open_lan(control: ByteStream, link: ClipboardLink, limits: TransferLimits) -> (FrameSender, FrameInbox, FrameIoGuard) {
+    let (mut sender, mut inbox, mut guard) = open_control(control, limits);
+    let (tx, outgoing) = mpsc::channel(2);
+    let (incoming, rx) = mpsc::channel(2);
+    sender.clipboard = Some(tx);
+    inbox.clipboard = Some(rx);
+    let (online, status) = watch::channel(false);
+    guard.clipboard = status;
+    guard.readers.push(tokio::spawn(run_clipboard(link, outgoing, incoming, limits, online)));
+    (sender, inbox, guard)
+}
+
+async fn run_clipboard(
+    mut link: ClipboardLink,
+    mut outgoing: mpsc::Receiver<QueuedFrame>,
+    incoming: mpsc::Sender<Result<Frame>>,
+    limits: TransferLimits,
+    online: watch::Sender<bool>,
+) {
+    let mut pending = None;
+    let mut delay = Duration::from_millis(100);
+    loop {
+        let result = match link.establish().await {
+            Ok(stream) => {
+                delay = Duration::from_millis(100);
+                tracing::debug!("独立剪贴板 TCP 已认证");
+                online.send_replace(true);
+                let (read, write) = tokio::io::split(stream);
+                // 任何一半失败都丢弃整个旧连接. 控制和输入使用不同 socket, 不受影响.
+                tokio::select! {
+                    result = read_clipboard(read, &incoming, limits) => result,
+                    result = write_clipboard(write, &mut outgoing, &mut pending, limits) => result,
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let Err(error) = result else { return };
+        online.send_if_modified(|value| std::mem::replace(value, false));
+        tracing::warn!(%error, ?delay, "剪贴板连接中断, 单独重连");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
+async fn read_clipboard(reader: impl AsyncRead + Unpin, incoming: &mpsc::Sender<Result<Frame>>, limits: TransferLimits) -> Result<()> {
+    let mut reader = FrameReader::with_limits(reader, limits);
+    loop {
+        let frame = reader.read_frame_on_lane(true).await?;
+        if incoming.send(Ok(frame)).await.is_err() { return Ok(()); }
+    }
+}
+
+async fn write_clipboard(
+    writer: impl AsyncWrite + Unpin,
+    outgoing: &mut mpsc::Receiver<QueuedFrame>,
+    pending: &mut Option<QueuedFrame>,
+    limits: TransferLimits,
+) -> Result<()> {
+    let mut writer = FrameWriter::with_limits(writer, limits);
+    loop {
+        if pending.is_none() { *pending = outgoing.recv().await; }
+        let Some(item) = pending.as_ref() else { return Ok(()) };
+        let cancelled = || item.receipt.as_ref().is_some_and(oneshot::Sender::is_closed);
+        // 重连从头发送同一 ID, 不复制文件内容. 被新复制抢占的事务连头都不再发.
+        let result = match &item.frame {
+            Frame::ClipboardTransfer(transfer) => writer.write_interruptible(Frame::ClipboardTransfer(transfer.clone()), cancelled).await,
+            _ => Err(anyhow::anyhow!("独立剪贴板连接只接收带身份的事务")),
+        };
+        if let Err(error) = &result && matches!(item.frame, Frame::ClipboardTransfer(_)) && frame_size_limit_message(error).is_none() {
+            return result;
+        }
+        if let Some(receipt) = pending.take().and_then(|item| item.receipt) { let _ = receipt.send(result); }
     }
 }
 
@@ -88,7 +167,7 @@ fn open_inner(control: ByteStream, clipboard: Option<ByteStream>, limits: Transf
         writers.push(spawn_writer(writer, outgoing, incoming, limits));
         (Some(tx), Some(rx))
     } else { (None, None) };
-    (FrameSender { control: control_tx, clipboard: clipboard_tx, reliable: None }, FrameInbox { control: control_rx, clipboard: clipboard_rx }, FrameIoGuard { readers, writers })
+    (FrameSender { control: control_tx, clipboard: clipboard_tx, reliable: None }, FrameInbox { control: control_rx, clipboard: clipboard_rx }, FrameIoGuard { readers, writers, clipboard: watch::channel(split).1 })
 }
 fn spawn_reader(reader: impl AsyncRead + Unpin + Send + 'static, incoming: mpsc::Sender<Result<Frame>>, limits: TransferLimits, clipboard: Option<bool>) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -157,31 +236,18 @@ mod tests {
         assert!(matches!(reader.read_frame().await.unwrap(), Frame::Control(ControlMessage::Goodbye)));
     }
     #[tokio::test]
-    async fn stalled_bulk_writer_does_not_block_control_or_input() {
+    async fn stalled_bulk_writer_does_not_block_control() {
         let (a, b) = tokio::io::duplex(2048);
-        let (a, _a_mux) = super::super::mux::open(ByteStream::new(a));
-        let (b, _b_mux) = super::super::mux::open(ByteStream::new(b));
+        let (a_clipboard, b_clipboard) = tokio::io::duplex(2048);
         let limits = TransferLimits::default();
-        let (sender, _inbox, _io) = open(a.control, Some(a.clipboard), limits);
+        let (sender, _inbox, _io) = open(ByteStream::new(a), Some(ByteStream::new(a_clipboard)), limits);
         let (sender, _delivery) = sender.reliable_clipboard();
         sender.send(Frame::Clipboard(clipboard(512 * 1024))).await.unwrap();
         sender.send(Frame::Control(ControlMessage::CapabilitiesAck { generation: 17 })).await.unwrap();
-        let id = uuid::Uuid::new_v4();
-        let (a_lane, _ag) = super::super::generation::open(a.input);
-        let (b_lane, _bg) = super::super::generation::open(b.input);
-        let mut a_input = a_lane.lease(id).unwrap();
-        let mut b_input = b_lane.lease(id).unwrap();
-        a_input.write_all(&[1, 2, 3]).await.unwrap();
-        let mut reader = FrameReader::with_limits(b.control, limits);
-        let (frame, input) = tokio::time::timeout(Duration::from_secs(1), async {
-            let frame = reader.read_frame_on_lane(false).await.unwrap();
-            let mut data = [0; 3]; b_input.read_exact(&mut data).await.unwrap();
-            (frame, data)
-        }).await.unwrap();
+        let mut reader = FrameReader::with_limits(b, limits);
+        let frame = tokio::time::timeout(Duration::from_secs(1), reader.read_frame_on_lane(false)).await.unwrap().unwrap();
         assert!(matches!(frame, Frame::Control(ControlMessage::CapabilitiesAck { generation: 17 })));
-        assert_eq!(input, [1, 2, 3]);
-        // 原始剪贴板 lane 之前一直没有读取, 优先消息已到达后再恢复完整文件读取.
-        let mut bulk = FrameReader::with_limits(b.clipboard, limits);
+        let mut bulk = FrameReader::with_limits(b_clipboard, limits);
         let payload = tokio::time::timeout(Duration::from_secs(3), bulk.read_frame_on_lane(true)).await.unwrap().unwrap();
         let Frame::ClipboardTransfer(transfer) = payload else { panic!("应保留可靠传输身份") }; assert_eq!(*transfer.payload, clipboard(512 * 1024));
         sender.clipboard_receipt(transfer.stamp, true);

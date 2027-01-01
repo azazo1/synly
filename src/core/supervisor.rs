@@ -1241,7 +1241,7 @@ mod tests {
         let (mut supervisor, _) = AppSupervisor::new(test_config(), false);
         let peer = RuntimePeerSummary { device_id: Uuid::new_v4(), display_name: "peer".into() };
         let other = RuntimePeerSummary { device_id: Uuid::new_v4(), display_name: "other".into() };
-        let status = TransportStatus { input_running: true, clipboard_enabled: true, audio_running: true, audio_waiting: false, audio_failed: false, audio_unavailable: false, switching: false, failed: false, requires_manual_activation: true, input_hotkey: "ctrl+alt+shift+esc".to_owned() };
+        let status = TransportStatus { input_running: true, clipboard_enabled: true, clipboard_connected: true, audio_running: true, audio_waiting: false, audio_failed: false, audio_unavailable: false, switching: false, failed: false, requires_manual_activation: true, input_hotkey: "ctrl+alt+shift+esc".to_owned() };
         supervisor.handle_runtime_event(RuntimeEvent::Connected(peer.clone()));
         supervisor.handle_runtime_event(RuntimeEvent::Transport { peer: other, status: status.clone() });
         assert!(supervisor.snapshot.sessions[0].transport.is_none());

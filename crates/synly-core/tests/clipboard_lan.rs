@@ -8,8 +8,14 @@ use std::sync::{
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use synly_core::device::TrustedDeviceConfig;
-use synly_core::protocol::{ClipboardFile, ClipboardPayload, Frame, TransferLimits};
-use synly_core::transport::{frames, mux, stream::ByteStream};
+use synly_core::protocol::{
+    ClipboardFile, ClipboardPayload, ControlMessage, Frame, FrameReader, TransferLimits,
+};
+use synly_core::transport::{
+    auxiliary::{ClipboardLink, Routes, read_preamble},
+    frames,
+    stream::ByteStream,
+};
 use synly_core::{crypto, identity};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -71,7 +77,16 @@ async fn lan_throughput_and_preemption() {
         .unwrap();
 }
 
-async fn run() {
+struct Pair {
+    listener: TcpListener,
+    routes: Routes,
+    client: ClipboardLink,
+    host: ClipboardLink,
+    client_control: ByteStream,
+    host_control: ByteStream,
+}
+
+async fn pair() -> Pair {
     let client = identity::generate_device_config("sender".into()).unwrap();
     let server = identity::generate_device_config("receiver".into()).unwrap();
     let trusted = TrustedDeviceConfig {
@@ -101,7 +116,126 @@ async fn run() {
         connector.connect(crypto::server_name().unwrap(), c),
         acceptor.accept(s)
     );
-    let (read, write) = tokio::io::split(s.unwrap());
+    let (c, s) = (c.unwrap(), s.unwrap());
+    let routes = Routes::default();
+    let client = ClipboardLink::client(
+        listener.local_addr().unwrap(),
+        crypto::clipboard_client(&c).unwrap(),
+    );
+    let host = ClipboardLink::host(&routes, crypto::clipboard_server(&s).unwrap()).unwrap();
+    Pair {
+        listener,
+        routes,
+        client,
+        host,
+        client_control: ByteStream::new(c),
+        host_control: ByteStream::new(s),
+    }
+}
+
+async fn accept(
+    listener: &TcpListener,
+    routes: &Routes,
+    host: &mut ClipboardLink,
+) -> tokio_rustls::TlsStream<TcpStream> {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let id = read_preamble(&mut socket).await.unwrap();
+    assert!(routes.dispatch(id, socket));
+    host.establish().await.unwrap()
+}
+
+#[tokio::test]
+async fn clipboard_reconnects_without_replacing_control_or_delivering_a_partial_file() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let Pair {
+            listener,
+            routes,
+            client,
+            mut host,
+            client_control,
+            host_control,
+        } = pair().await;
+        let (tx, _rx, _guard) = frames::open_lan(client_control, client, TransferLimits::default());
+        let (tx, _delivery) = tx.reliable_clipboard();
+        let mut ctrl = FrameReader::new(host_control);
+        let mut first = accept(&listener, &routes, &mut host).await;
+        tx.send(Frame::Clipboard(payload(8 * 1024 * 1024)))
+            .await
+            .unwrap();
+        let mut prefix = [0; 4096];
+        tokio::io::AsyncReadExt::read_exact(&mut first, &mut prefix)
+            .await
+            .unwrap();
+        drop(first);
+        tx.send(Frame::Control(ControlMessage::CapabilitiesAck {
+            generation: 5,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            ctrl.read_frame_on_lane(false).await.unwrap(),
+            Frame::Control(ControlMessage::CapabilitiesAck { generation: 5 })
+        ));
+        let mut next = payload(128);
+        next.text = Some("替换断开的文件".to_owned());
+        tx.send(Frame::Clipboard(next.clone())).await.unwrap();
+        let second = accept(&listener, &routes, &mut host).await;
+        let Frame::ClipboardTransfer(transfer) = FrameReader::new(second)
+            .read_frame_on_lane(true)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(transfer.stamp.sequence, 2);
+        assert_eq!(*transfer.payload, next);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn route_id_alone_cannot_authenticate_another_control_session() {
+    let first = pair().await;
+    let mut second = pair().await;
+    let ClipboardLink::Client { connector, .. } = first.client else {
+        panic!()
+    };
+    let ClipboardLink::Client {
+        connector: current, ..
+    } = &mut second.client
+    else {
+        panic!()
+    };
+    *current = connector;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (server, client) = tokio::join!(
+            async {
+                let (mut socket, _) = second.listener.accept().await.unwrap();
+                let id = read_preamble(&mut socket).await.unwrap();
+                assert!(second.routes.dispatch(id, socket));
+                second.host.establish().await
+            },
+            second.client.establish()
+        );
+        assert!(server.is_err() && client.is_err());
+    })
+    .await
+    .unwrap();
+}
+
+async fn run() {
+    let Pair {
+        listener,
+        routes,
+        client,
+        mut host,
+        client_control,
+        host_control,
+    } = pair().await;
+    let (tx, _rx, _wa) = frames::open_lan(client_control, client, TransferLimits::default());
+    let (tx, _delivery) = tx.reliable_clipboard();
+    let (read, write) = tokio::io::split(accept(&listener, &routes, &mut host).await);
     const SIZE: usize = 32 * 1024 * 1024;
     let (paused, blocked) = oneshot::channel();
     let (resume, gate) = oneshot::channel();
@@ -113,11 +247,11 @@ async fn run() {
         paused: Some(paused),
         resume: Some(gate),
     };
-    let (a, _ma) = mux::open(ByteStream::new(c.unwrap()));
-    let (b, _mb) = mux::open(ByteStream::new(tokio::io::join(read, write)));
-    let (tx, _rx, _wa) = frames::open(a.control, Some(a.clipboard), TransferLimits::default());
-    let (tx, _delivery) = tx.reliable_clipboard();
-    let (_tx, mut rx, _wb) = frames::open(b.control, Some(b.clipboard), TransferLimits::default());
+    let (_tx, mut rx, _wb) = frames::open(
+        host_control,
+        Some(ByteStream::new(tokio::io::join(read, write))),
+        TransferLimits::default(),
+    );
     let data = payload(SIZE);
     let started = Instant::now();
     tx.send(Frame::Clipboard(data)).await.unwrap();
@@ -136,6 +270,20 @@ async fn run() {
 
     tx.send(Frame::Clipboard(payload(SIZE))).await.unwrap();
     let before = blocked.await.unwrap();
+    tx.send(Frame::Control(ControlMessage::CapabilitiesAck {
+        generation: 17,
+    }))
+    .await
+    .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        frame,
+        Frame::Control(ControlMessage::CapabilitiesAck { generation: 17 })
+    ));
     let latest = ClipboardPayload {
         text: Some("新内容".into()),
         files: vec![],

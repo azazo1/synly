@@ -11,6 +11,7 @@ use crate::protocol::{
 use crate::reconnect::{self, AttemptVerdict, ReconnectPolicy};
 use crate::settings::{AudioMode, ClipboardMode};
 use crate::transport::stream::{AsyncByteStream, ByteStream};
+use crate::transport::auxiliary::ClipboardLink;
 use anyhow::{Context, Result, anyhow, bail};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -555,6 +556,7 @@ async fn complete_trusted_pairing<T: AsyncByteStream + 'static>(
         other => bail!("意外的可信配对响应: {other:?}"),
     };
     Ok(AuthenticatedSession {
+        clipboard: ClipboardLink::client(remote_socket.context("缺少控制连接对端地址")?, crypto::clipboard_client(&stream)?),
         stream: ByteStream::new(stream),
         remote_socket,
         remote,
@@ -784,6 +786,7 @@ async fn connect_bootstrap_inner(
     }
 
     Ok(AuthenticatedSession {
+        clipboard: ClipboardLink::client(remote_socket.context("缺少控制连接对端地址")?, crypto::clipboard_client(&stream)?),
         stream: ByteStream::new(stream),
         remote_socket,
         remote,
@@ -830,7 +833,7 @@ fn active_identity_revoked(peer: &DeviceIdentity, previous: &[TrustedDeviceConfi
 }
 
 struct AuthenticatedSession {
-    // 只在应用认证完成后擦除 TLS 承载类型, 业务会话不依赖 TCP.
+    clipboard: ClipboardLink,
     stream: ByteStream,
     remote_socket: Option<std::net::SocketAddr>,
     remote: DeviceIdentity,
@@ -888,8 +891,7 @@ async fn run_session(
         );
     }
 
-    let (channels, _mux) = crate::transport::mux::open(session.stream);
-    let (frame_tx, mut incoming_rx, frame_io) = crate::transport::frames::open(channels.control, Some(channels.clipboard), config.transfer_limits);
+    let (frame_tx, mut incoming_rx, frame_io) = crate::transport::frames::open_lan(session.stream, session.clipboard, config.transfer_limits);
     let (frame_tx, clipboard_sender_guard) = frame_tx.reliable_clipboard();
 
     let mut initial_update = capability_state.set_local(local_capabilities);
@@ -1167,7 +1169,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_pairing_supports_tls_over_a_non_tcp_stream_and_waits_for_application_receipt() {
+    async fn trusted_pairing_uses_separate_clipboard_tls_and_waits_for_application_receipt() {
         use crate::{crypto, identity, protocol::{ControlMessage, Frame, PairAuthMethod, SessionAgreement, TransferLimits}, transport::stream::ByteStream};
         use crate::device::TrustedDeviceConfig;
         let make_config = |name: &str| super::ClientConfig {
@@ -1191,7 +1193,12 @@ mod tests {
         let trusted_server = trust(&server);
         let acceptor = crypto::build_server_acceptor(&server.device, &[trust(&client)]).unwrap();
         let connector = crypto::build_client_connector(&client.device, &trusted_server.tls_root_certificate).unwrap();
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let sockets = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = sockets.local_addr().unwrap();
+        let (client_io, server_io) = tokio::join!(tokio::net::TcpStream::connect(address), sockets.accept());
+        let (client_io, server_io) = (client_io.unwrap(), server_io.unwrap().0);
+        client_io.set_nodelay(true).unwrap();
+        server_io.set_nodelay(true).unwrap();
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
             let mut stream = acceptor.accept(ByteStream::new(server_io)).await.unwrap();
@@ -1202,8 +1209,12 @@ mod tests {
             let capabilities = super::client_capabilities(ClipboardMode::Both);
             let proof = crypto::sign_trusted_pair_decision(server.device.identity_private_key().unwrap(), &exporter, &request_id, true, "已授权", &server_identity, &agreement, &capabilities, true, false).unwrap();
             super::write_frame(&mut stream, server.transfer_limits, Frame::Control(ControlMessage::PairDecision { accepted: true, message: "已授权".to_owned(), server: server_identity, capabilities, clipboard_agreement: agreement, auth_method: PairAuthMethod::TrustedDevice, server_trusts_client: true, proof, trust_established: false })).await.unwrap();
-            let (channels, _mux) = crate::transport::mux::open(ByteStream::new(stream));
-            let (frame_tx, mut frames, _frame_io) = crate::transport::frames::open(channels.control, Some(channels.clipboard), server.transfer_limits);
+            let routes = crate::transport::auxiliary::Routes::default();
+            let link = super::ClipboardLink::host(&routes, crypto::clipboard_server(&stream).unwrap()).unwrap();
+            let (frame_tx, mut frames, _frame_io) = crate::transport::frames::open_lan(ByteStream::new(stream), link, server.transfer_limits);
+            let (mut socket, _) = sockets.accept().await.unwrap();
+            let id = crate::transport::auxiliary::read_preamble(&mut socket).await.unwrap();
+            assert!(routes.dispatch(id, socket));
             assert!(matches!(frames.recv().await.unwrap().unwrap(), Frame::Control(ControlMessage::CapabilitiesUpdate { generation: 0, .. })));
             let stamp = crate::transport::clipboard::ClipboardStamp { id: Uuid::new_v4(), sequence: 1 };
             let transfer = crate::protocol::ClipboardTransfer { stamp, payload: std::sync::Arc::new(crate::protocol::ClipboardPayload { text: Some("应用前不能确认".to_owned()), rich_text: None, html: None, image: None, files: vec![] }) };
@@ -1225,13 +1236,13 @@ mod tests {
             frame_tx.send_and_flush(Frame::Control(ControlMessage::ClipboardApplied { stamp: sent.stamp })).await.unwrap();
             assert!(tokio::time::timeout(std::time::Duration::from_millis(20), frames.recv()).await.is_err());
             frame_tx.send_and_flush(Frame::Control(ControlMessage::Goodbye)).await.unwrap();
-            // 复用子流 flush 不是 native/TLS 已交付屏障. 保持承载到客户端读到 Goodbye.
+            // 保持连接到客户端读到 Goodbye.
             finished_rx.await.unwrap();
         });
         let stream = connector.connect(crypto::server_name().unwrap(), ByteStream::new(client_io)).await.unwrap();
-        let session = super::complete_trusted_pairing(&client, stream, &trusted_server, None).await.unwrap();
+        let session = super::complete_trusted_pairing(&client, stream, &trusted_server, Some(address)).await.unwrap();
         assert_eq!(session.remote.device_id, trusted_server.device_id);
-        assert!(session.remote_socket.is_none());
+        assert_eq!(session.remote_socket, Some(address));
         let state = std::sync::Arc::new(std::sync::Mutex::new(super::ClientState::Connecting));
         tokio::time::timeout(std::time::Duration::from_secs(3), super::run_session(&mut client, &listener, &mut commands_rx, &state, session, &tokio_util::sync::CancellationToken::new())).await.unwrap().unwrap();
         let _ = finished_tx.send(());

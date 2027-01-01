@@ -16,7 +16,7 @@ const DEFAULT_MAX_FRAME_DATA_LEN: usize = 128 * 1024 * 1024;
 const DEFAULT_MAX_CLIPBOARD_BINARY_LEN: usize = 100 * 1024 * 1024;
 const CLIPBOARD_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
-pub const PROTOCOL_VERSION: u16 = 23;
+pub const PROTOCOL_VERSION: u16 = 24;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -176,14 +176,11 @@ pub enum ControlMessage {
         message: String,
     },
     Goodbye,
-    InputMuxOffer { epoch: CapabilityEpoch, generation: Uuid },
-    InputMuxReady { epoch: CapabilityEpoch, generation: Uuid },
-    InputPath { epoch: CapabilityEpoch, generation: Uuid, message: crate::transport::routing::RouteMessage },
     InputPathFailed { epoch: CapabilityEpoch, generation: Uuid },
     ClipboardApplied { stamp: crate::transport::clipboard::ClipboardStamp },
     ClipboardRejected { stamp: crate::transport::clipboard::ClipboardStamp },
-    /// 对端请求重建输入子流: 收到后停止当前输入任务, 由 host 重新发起四阶段协商.
-    InputReset { epoch: CapabilityEpoch },
+    /// 只允许重置当前输入连接, 迟到的旧请求不能关闭新连接.
+    InputReset { epoch: CapabilityEpoch, generation: Uuid },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

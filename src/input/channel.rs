@@ -8,13 +8,11 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::sync::Arc;
 pub use synly_core::input::InputChannelOffer;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use synly_core::transport::auxiliary::{read_preamble, write_preamble};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use uuid::Uuid;
 
-pub const INPUT_PREAMBLE_MAGIC: &[u8; 12] = b"SYNLY-INPUT\0";
-pub const INPUT_AUX_VERSION: u16 = 1;
 const INPUT_ALPN: &[u8] = b"synly-input/1";
 const INPUT_EXPORTER_LABEL: &[u8] = b"synly/input/aux/v1";
 const INPUT_PROOF_LABEL: &[u8] = b"synly-input-proof-v1";
@@ -175,35 +173,6 @@ fn input_server_name() -> Result<ServerName<'static>> {
     Ok(ServerName::try_from("synly.local")?.to_owned())
 }
 
-pub async fn write_preamble<W>(socket: &mut W, session_id: Uuid) -> Result<()>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    socket.write_all(INPUT_PREAMBLE_MAGIC).await?;
-    socket.write_u16(INPUT_AUX_VERSION).await?;
-    socket.write_all(session_id.as_bytes()).await?;
-    socket.flush().await?;
-    Ok(())
-}
-
-pub async fn read_preamble<R>(socket: &mut R) -> Result<Uuid>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut magic = [0u8; INPUT_PREAMBLE_MAGIC.len()];
-    socket.read_exact(&mut magic).await?;
-    if &magic != INPUT_PREAMBLE_MAGIC {
-        bail!("输入辅助连接前导标识无效");
-    }
-    let version = socket.read_u16().await?;
-    if version != INPUT_AUX_VERSION {
-        bail!("不支持的输入辅助协议版本: {version}");
-    }
-    let mut session_id = [0u8; 16];
-    socket.read_exact(&mut session_id).await?;
-    Ok(Uuid::from_bytes(session_id))
-}
-
 fn export_client(
     stream: &tokio_rustls::client::TlsStream<TcpStream>,
     session_id: Uuid,
@@ -259,6 +228,9 @@ fn verify_proof(
     mac.verify_slice(proof)
         .map_err(|_| anyhow::anyhow!("输入辅助连接 HMAC 证明无效"))
 }
+
+#[cfg(test)]
+mod isolation;
 
 #[cfg(test)]
 mod tests {

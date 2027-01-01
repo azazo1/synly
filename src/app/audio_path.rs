@@ -83,13 +83,13 @@ mod tests {
     async fn audio_loss_and_failure_do_not_restart_without_new_path_or_capability() {
         let caps = RuntimeCapabilities { clipboard_mode: ClipboardMode::Off, audio_mode: AudioMode::Send, input_mode: InputMode::Off };
         let state = CapabilityState::new(true, caps, RuntimeCapabilities { audio_mode: AudioMode::Receive, ..caps });
-        let mut runtime = CapabilityTaskRuntime::new(&crate::clipboard::ClipboardRuntimeOptions { max_file_bytes: 1024, max_cache_bytes: None, cache_dir: ".tmp/audio-path-unused".into() }, SessionRole::Host);
+        let mut runtime = CapabilityTaskRuntime::new(&crate::clipboard::ClipboardRuntimeOptions { max_file_bytes: 1024, max_cache_bytes: None, cache_dir: ".tmp/audio-path-unused".into() });
         let tuning = InputRuntimeOptions { mode: InputMode::Off, edge: input::ScreenEdge::Left, hotkey: input::Hotkey::DEFAULT.parse().unwrap(), reverse_mouse_wheel: false, reverse_trackpad: false, native_scroll_macos_to_windows: false, native_scroll_windows_to_macos: false, block_switch_on_press: false, filter_app_events: false, keep_awake: false, key_mapping: input::KeyMappingConfig::default(), cursor_mode: input::CursorMode::Desktop };
         let activity = Arc::new(AtomicBool::new(false)); let (wire, _peer) = tokio::io::duplex(4096);
         let (tx, _inbox, _guard) = synly_core::transport::frames::open_control(ByteStream::new(wire), TransferLimits::default());
-        let mut context = CapabilityRefreshContext { session_role: SessionRole::Host, peer_device_id: Uuid::nil(), input_mux: None, input_transport: None, remote_socket_addr: None,
+        let mut context = CapabilityRefreshContext { session_role: SessionRole::Host, peer_device_id: Uuid::nil(), remote_socket_addr: None,
             audio_master_secret: [7; 32], audio_lan: None, audio_layout: audio::AudioLayout::Stereo, input_master_secret: [1; 32], input_options: &tuning,
-            input_inbox: None, input_session_id: None, input_socket_tx: None, input_routes: None, input_activity: &activity, clipboard_hub: None, tx: &tx };
+            routes: None, input_activity: &activity, clipboard_hub: None, tx: &tx };
         refresh(&state, &mut runtime, &context).await.unwrap(); assert!(runtime.audio_plan.is_none() && runtime.audio_task.is_none());
         let path = LanAudioPath { binding_id: Uuid::new_v4(), peer: "127.0.0.1:5050".parse().unwrap() }; context.audio_lan = Some(path);
         refresh(&state, &mut runtime, &context).await.unwrap(); assert!(runtime.audio_deadline.is_some() && runtime.audio_task.is_none());

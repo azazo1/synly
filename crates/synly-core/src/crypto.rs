@@ -286,6 +286,10 @@ pub fn build_bootstrap_client_connector(
         &client_public_key,
         &server_public_key,
     )?;
+    ephemeral_connector(tls_materials, b"synly/1")
+}
+
+fn ephemeral_connector(tls_materials: BootstrapTlsMaterials, alpn: &[u8]) -> Result<TlsConnector> {
     let mut roots = RootCertStore::empty();
     roots.add(tls_materials.root_certificate.clone())?;
     let mut config = ClientConfig::builder()
@@ -294,7 +298,7 @@ pub fn build_bootstrap_client_connector(
             tls_materials.client_materials.cert_chain,
             tls_materials.client_materials.private_key,
         )?;
-    config.alpn_protocols = vec![b"synly/1".to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
 
     Ok(TlsConnector::from(Arc::new(config)))
 }
@@ -315,6 +319,10 @@ pub fn build_bootstrap_server_acceptor(
         &client_public_key,
         &server_public_key,
     )?;
+    ephemeral_acceptor(tls_materials, b"synly/1")
+}
+
+fn ephemeral_acceptor(tls_materials: BootstrapTlsMaterials, alpn: &[u8]) -> Result<TlsAcceptor> {
     let mut roots = RootCertStore::empty();
     roots.add(tls_materials.root_certificate.clone())?;
     let mut config = ServerConfig::builder()
@@ -323,9 +331,33 @@ pub fn build_bootstrap_server_acceptor(
             tls_materials.server_materials.cert_chain,
             tls_materials.server_materials.private_key,
         )?;
-    config.alpn_protocols = vec![b"synly/1".to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
 
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+// 路由 ID 只用于在同一监听端口分发 socket. 独立的 TLS exporter 生成
+// 本次会话专用的临时双向证书, 不复用 PIN, 设备私钥或输入连接密钥.
+const CLIPBOARD_ALPN: &[u8] = b"synly-clipboard/1";
+const CLIPBOARD_ROUTE: &[u8] = b"EXPORTER-synly-clipboard-route-v1";
+const CLIPBOARD_TLS: &[u8] = b"EXPORTER-synly-clipboard-tls-v1";
+
+pub fn clipboard_client<T>(stream: &tokio_rustls::client::TlsStream<T>) -> Result<(Uuid, TlsConnector)> {
+    let tls = stream.get_ref().1;
+    let id = Uuid::from_bytes(tls.export_keying_material([0; 16], CLIPBOARD_ROUTE, None)?);
+    let secret = tls.export_keying_material([0; 32], CLIPBOARD_TLS, Some(id.as_bytes()))?;
+    Ok((id, ephemeral_connector(clipboard_materials(id, secret)?, CLIPBOARD_ALPN)?))
+}
+
+pub fn clipboard_server<T>(stream: &tokio_rustls::server::TlsStream<T>) -> Result<(Uuid, TlsAcceptor)> {
+    let tls = stream.get_ref().1;
+    let id = Uuid::from_bytes(tls.export_keying_material([0; 16], CLIPBOARD_ROUTE, None)?);
+    let secret = tls.export_keying_material([0; 32], CLIPBOARD_TLS, Some(id.as_bytes()))?;
+    Ok((id, ephemeral_acceptor(clipboard_materials(id, secret)?, CLIPBOARD_ALPN)?))
+}
+
+fn clipboard_materials(id: Uuid, secret: [u8; 32]) -> Result<BootstrapTlsMaterials> {
+    ephemeral_tls_materials(secret, &id.to_string(), b"clipboard-client", b"clipboard-server")
 }
 
 pub fn server_name() -> Result<ServerName<'static>> {
@@ -805,6 +837,15 @@ fn derive_bootstrap_tls_materials(
         client_public_key,
         server_public_key,
     );
+    ephemeral_tls_materials(bootstrap_secret, request_id, client_public_key, server_public_key)
+}
+
+fn ephemeral_tls_materials(
+    bootstrap_secret: [u8; 32],
+    request_id: &str,
+    client_public_key: &[u8],
+    server_public_key: &[u8],
+) -> Result<BootstrapTlsMaterials> {
     let root_seed = expand_bootstrap_secret(&bootstrap_secret, b"ca-seed");
     let client_seed = expand_bootstrap_secret(&bootstrap_secret, b"client-leaf-seed");
     let server_seed = expand_bootstrap_secret(&bootstrap_secret, b"server-leaf-seed");

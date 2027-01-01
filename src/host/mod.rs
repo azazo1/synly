@@ -4,7 +4,7 @@ pub(crate) mod session;
 
 pub(crate) use active_slot::{ActiveSlot, ActiveSlotReserver, ExpiryAction, SlotReservation};
 pub(crate) use clipboard_hub::ClipboardHub;
-pub(crate) use session::InputRouteRegistry;
+use synly_core::transport::auxiliary::{Routes, read_preamble};
 
 use crate::app::{
     PairingThrottle, configure_session_socket, finish_ctrl_c, handle_incoming_connection,
@@ -178,7 +178,7 @@ pub(crate) async fn run_host_runtime(
     let active_slot = Arc::new(std::sync::Mutex::new(ActiveSlot::with_preferred(
         preferred_active,
     )));
-    let input_routes = Arc::new(InputRouteRegistry::default());
+    let routes = Routes::default();
     let clipboard_hub = ClipboardHub::new(options.clipboard.clone());
     let (host_events_tx, mut host_events_rx) = mpsc::unbounded_channel::<HostEvent>();
     let mut sessions: HashMap<Uuid, HostSessionEntry> = HashMap::new();
@@ -194,30 +194,26 @@ pub(crate) async fn run_host_runtime(
                         let (mut socket, address) = accepted?;
                         configure_session_socket(&socket)?;
                         let mut first_byte = [0u8; 1];
-                        let is_input = matches!(
+                        let is_auxiliary = matches!(
                             time::timeout(Duration::from_millis(100), socket.peek(&mut first_byte)).await,
                             Ok(Ok(1)) if first_byte[0] == b'S'
                         );
-                        if is_input {
-                            match time::timeout(Duration::from_secs(1), input::read_input_preamble(&mut socket)).await {
+                        if is_auxiliary {
+                            match time::timeout(Duration::from_secs(1), read_preamble(&mut socket)).await {
                                 Ok(Ok(incoming_session_id)) => {
-                                    let connection = input::InputSocketConnection::new(
-                                        incoming_session_id,
-                                        socket,
-                                    );
-                                    if !input_routes.route(incoming_session_id, connection) {
+                                    if !routes.dispatch(incoming_session_id, socket) {
                                         tracing::warn!(
                                             %address,
                                             %incoming_session_id,
-                                            "输入辅助连接没有对应的会话路由, 已拒绝"
+                                            "辅助连接没有对应的会话路由, 已拒绝"
                                         );
                                     }
                                 }
                                 Ok(Err(error)) => {
-                                    tracing::warn!(%address, error = %error, "输入辅助连接前导验证失败");
+                                    tracing::warn!(%address, error = %error, "辅助连接前导验证失败");
                                 }
                                 Err(_) => {
-                                    tracing::warn!(%address, "输入辅助连接前导读取超时");
+                                    tracing::warn!(%address, "辅助连接前导读取超时");
                                 }
                             }
                             continue;
@@ -359,7 +355,7 @@ pub(crate) async fn run_host_runtime(
                                     *session,
                                     &options,
                                     profile,
-                                    Arc::clone(&input_routes),
+                                    routes.clone(),
                                     clipboard_hub.handle(),
                                     session_shutdown.clone(),
                                     host_events_tx.clone(),

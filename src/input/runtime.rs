@@ -17,8 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use synly_core::transport::auxiliary::Incoming;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -76,40 +75,10 @@ impl CursorMode {
     }
 }
 
-#[derive(Clone)]
-pub struct InputSocketInbox {
-    sockets: Arc<Mutex<mpsc::Receiver<InputSocketConnection>>>,
-}
-
-impl InputSocketInbox {
-    pub fn new(sockets: mpsc::Receiver<InputSocketConnection>) -> Self {
-        Self {
-            sockets: Arc::new(Mutex::new(sockets)),
-        }
-    }
-
-    async fn recv(&self) -> Option<InputSocketConnection> {
-        self.sockets.lock().await.recv().await
-    }
-}
-
-pub struct InputSocketConnection {
-    pub session_id: uuid::Uuid,
-    pub socket: TcpStream,
-}
-
-impl InputSocketConnection {
-    pub fn new(session_id: uuid::Uuid, socket: TcpStream) -> Self {
-        Self { session_id, socket }
-    }
-}
-
 pub enum InputSessionContext {
-    /// 已经通过主 TLS 与随机代次绑定, 不再建立辅助 TCP/TLS.
-    Multiplexed { stream: synly_core::transport::stream::ByteStream },
     Host {
         channel: InputHostChannel,
-        sockets: InputSocketInbox,
+        sockets: Incoming,
     },
     Client {
         offer: InputChannelOffer,
@@ -118,7 +87,7 @@ pub enum InputSessionContext {
 }
 
 impl InputSessionContext {
-    pub fn host(channel: InputHostChannel, sockets: InputSocketInbox) -> Self {
+    pub fn host(channel: InputHostChannel, sockets: Incoming) -> Self {
         Self::Host { channel, sockets }
     }
 
@@ -127,20 +96,36 @@ impl InputSessionContext {
     }
 }
 
-/// 输入子流与上层会话共享的状态: 是否正在控制对端, 以及用户是否请求重置连接.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputConnectionState {
+    Waiting,
+    Ready { require_manual: bool },
+}
+
+/// 输入 TCP 与上层会话共享控制, 重置和连接状态.
 #[derive(Clone, Default)]
 pub struct InputSessionSignals {
     activity: Option<Arc<AtomicBool>>,
     reset: Option<Arc<AtomicBool>>,
+    state: Option<tokio::sync::watch::Sender<InputConnectionState>>,
 }
 
 impl InputSessionSignals {
     pub fn activity(activity: Option<Arc<AtomicBool>>) -> Self {
-        Self { activity, reset: None }
+        Self { activity, ..Self::default() }
     }
 
     pub fn with_reset(activity: Option<Arc<AtomicBool>>, reset: Option<Arc<AtomicBool>>) -> Self {
-        Self { activity, reset }
+        Self { activity, reset, state: None }
+    }
+
+    pub fn report_to(mut self, state: tokio::sync::watch::Sender<InputConnectionState>) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    fn report(&self, value: InputConnectionState) {
+        if let Some(state) = &self.state { state.send_replace(value); }
     }
 
     fn set_activity(&self, active: bool) {
@@ -192,7 +177,7 @@ pub async fn run_input_session(
 
 /// 功能路径切换后的新连接必须先经过用户热键确认, 不能由残留边缘坐标激活.
 pub async fn run_input_session_with_gate(
-    context: InputSessionContext,
+    mut context: InputSessionContext,
     master_secret: [u8; 32],
     local_role: LocalInputRole,
     options: InputRuntimeOptions,
@@ -201,106 +186,41 @@ pub async fn run_input_session_with_gate(
 ) -> Result<()> {
     signals.set_activity(false);
     let filter_app_events = options.filter_app_events && matches!(local_role, LocalInputRole::Send);
-    let mut platform =
-        platform::start_with_filter(options.mode, options.hotkey, filter_app_events)?;
-    tracing::info!(role = ?local_role, "输入同步运行时已启动");
-    match context {
-        InputSessionContext::Multiplexed { stream } => {
-            let result = run_established(stream, local_role, &options, &mut platform, &signals, require_manual_activation).await;
-            cleanup_platform(&platform);
-            result
+    let mut delay = RECONNECT_MIN;
+    loop {
+        let result = match &mut context {
+            InputSessionContext::Host { channel, sockets } => {
+                let socket = sockets.recv().await.context("输入连接路由已关闭")?;
+                time::timeout(AUTH_TIMEOUT, channel.accept_after_preamble(socket, sockets.id(), &master_secret)).await
+            }
+            InputSessionContext::Client { offer, remote_addr } => {
+                time::timeout(AUTH_TIMEOUT, super::channel::connect(*remote_addr, offer, &master_secret)).await
+            }
+        };
+        match result {
+            Ok(Ok(stream)) => {
+                // 认证通过后才开启平台监听. 断线就释放按键和捕获, 重连不复用旧事件队列.
+                let mut platform = platform::start_with_filter(options.mode, options.hotkey, filter_app_events)?;
+                delay = RECONNECT_MIN;
+                let result = run_established(stream, local_role, &options, &mut platform, &signals, require_manual_activation).await;
+                signals.report(InputConnectionState::Waiting);
+                signals.set_activity(false);
+                if let Err(error) = result {
+                    if platform_is_terminal(&platform) || is_input_reset(&error) || signals.reset.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, "输入 TCP 已断开, 重连后需手动激活");
+                }
+                require_manual_activation = true;
+            }
+            Ok(Err(error)) => tracing::warn!(%error, "输入 TCP 连接或认证失败"),
+            Err(_) => tracing::warn!("输入 TCP 连接或认证超时"),
         }
-        InputSessionContext::Host { channel, sockets } => loop {
-            let connection = sockets
-                .recv()
-                .await
-                .context("输入辅助连接等待期间主会话已结束")?;
-            match time::timeout(
-                AUTH_TIMEOUT,
-                channel.accept_after_preamble(
-                    connection.socket,
-                    connection.session_id,
-                    &master_secret,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(stream)) => {
-                    if let Err(err) = run_established(
-                        stream,
-                        local_role,
-                        &options,
-                        &mut platform,
-                        &signals,
-                        require_manual_activation,
-                    )
-                    .await
-                    {
-                        cleanup_platform(&platform);
-                        if platform_is_terminal(&platform) || is_input_reset(&err) {
-                            return Err(err);
-                        }
-                        require_manual_activation = true;
-                        tracing::warn!(error = %err, "输入辅助连接已断开, 重连后等待用户手动激活");
-                    }
-                }
-                Ok(Err(err)) => {
-                    cleanup_platform(&platform);
-                    tracing::warn!(error = %err, "输入辅助连接认证失败");
-                }
-                Err(_) => {
-                    cleanup_platform(&platform);
-                    tracing::warn!("输入辅助连接认证超时");
-                }
-            }
-        },
-        InputSessionContext::Client { offer, remote_addr } => {
-            let mut delay = RECONNECT_MIN;
-            loop {
-                let established = match time::timeout(
-                    AUTH_TIMEOUT,
-                    super::channel::connect(remote_addr, &offer, &master_secret),
-                )
-                .await
-                {
-                    Ok(Ok(stream)) => {
-                        delay = RECONNECT_MIN;
-                        run_established(
-                            stream,
-                            local_role,
-                            &options,
-                            &mut platform,
-                            &signals,
-                            require_manual_activation,
-                        )
-                        .await
-                    }
-                    Ok(Err(err)) => Err(err),
-                    Err(_) => Err(anyhow::anyhow!("输入辅助连接认证超时")),
-                };
-                cleanup_platform(&platform);
-                if let Err(err) = established {
-                    if platform_is_terminal(&platform) || is_input_reset(&err) {
-                        return Err(err);
-                    }
-                    require_manual_activation = true;
-                    tracing::warn!(error = %err, retry_secs = delay.as_secs(), "输入辅助连接将在退避后重连, 新连接等待用户手动激活");
-                    time::sleep(delay).await;
-                    delay = Duration::from_secs(
-                        delay
-                            .as_secs()
-                            .saturating_mul(2)
-                            .min(RECONNECT_MAX.as_secs()),
-                    );
-                }
-            }
+        if matches!(context, InputSessionContext::Client { .. }) {
+            time::sleep(delay).await;
+            delay = (delay * 2).min(RECONNECT_MAX);
         }
     }
-}
-
-fn cleanup_platform(platform: &platform::PlatformHandle) {
-    let _ = platform.backend.set_capture(false);
-    let _ = platform.backend.release_all();
 }
 
 fn platform_is_terminal(platform: &platform::PlatformHandle) -> bool {
@@ -346,6 +266,7 @@ async fn run_established<T: AsyncByteStream + 'static>(
         remote_displays = remote_layout.displays.len(),
         "输入通道布局交换完成"
     );
+    signals.report(InputConnectionState::Ready { require_manual: require_manual_activation });
 
     // 读取帧必须由单独任务连续完成, 避免 select 取消半包读取后破坏帧边界.
     let (mut incoming, incoming_motion, reader_task) = spawn_input_reader(reader);

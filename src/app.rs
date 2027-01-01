@@ -1,4 +1,4 @@
-use synly_core::transport::routing::TransportKind;
+use synly_core::transport::auxiliary::{ClipboardLink, Routes};
 use synly_core::transport::frames::FrameSender;
 
 mod audio_path;
@@ -11,13 +11,12 @@ use crate::config::{DeviceConfig, SynlyConfig, TrustedDeviceConfig};
 use crate::crypto;
 use crate::discovery::{self, Advertisement, DiscoveredPeer, format_display_name};
 use crate::host::clipboard_hub::ClipboardHubHandle;
-use crate::host::session::InputRouteRegistry;
 use crate::host::{
     ActiveSlotReserver, SessionCapabilityProfile, SlotReservation, runtime_options_for_profile,
 };
 use crate::input::{
-    self, InputHostChannel, InputMode, InputRuntimeOptions, InputSessionContext,
-    InputSessionSignals, InputSocketConnection, InputSocketInbox, LocalInputRole, negotiate_input,
+    self, InputConnectionState, InputHostChannel, InputMode, InputRuntimeOptions, InputSessionContext,
+    InputSessionSignals, LocalInputRole, negotiate_input,
 };
 use crate::protocol::{
     AudioLayout as ProtocolAudioLayout, CapabilityEpoch, ClipboardPayload, ControlMessage,
@@ -75,8 +74,7 @@ pub(crate) enum SessionRole {
 
 pub(crate) struct AuthenticatedSession {
     pub(crate) role: SessionRole,
-    // TLS 认证和 exporter 提取完成后, 会话只依赖承载字节流.
-    pub(crate) stream: ByteStream,
+    pub(crate) stream: TlsStream<TcpStream>,
     pub(crate) trusted_reconnect: bool,
     pub(crate) session_id: Uuid,
     pub(crate) remote: DeviceIdentity,
@@ -356,10 +354,7 @@ async fn connect_and_run_session(
                 audio_layout: options.audio_layout,
                 input_mode: options.input_mode,
                 input_options: options.input.clone(),
-                input_inbox: None,
-                input_session_id: None,
-                input_socket_tx: None,
-                input_routes: None,
+                routes: None,
                 clipboard_options: &options.clipboard,
                 transfer_limits: options.transfer_limits,
                 control: options.control.clone(),
@@ -936,7 +931,7 @@ async fn handle_trusted_incoming_connection(
     Ok(Some((
         AuthenticatedSession {
             role: SessionRole::Host,
-            stream: ByteStream::new(tls_stream),
+            stream: tls_stream,
             trusted_reconnect: true,
             session_id: Uuid::parse_str(&request_id)?,
             remote: payload.client,
@@ -1386,7 +1381,7 @@ async fn handle_bootstrap_incoming_connection(
     Ok(Some((
         AuthenticatedSession {
             role: SessionRole::Host,
-            stream: ByteStream::new(tls_stream),
+            stream: tls_stream,
             trusted_reconnect: false,
             session_id: Uuid::parse_str(&request_id)?,
             remote: payload.client,
@@ -1557,7 +1552,7 @@ where
     print_connected_peer(&remote, &remote_capabilities, options.input_mode)?;
     Ok(AuthenticatedSession {
         role: SessionRole::Client,
-        stream: ByteStream::new(tls_stream),
+        stream: tls_stream,
         trusted_reconnect: true,
         session_id: Uuid::parse_str(&request_id)?,
         remote,
@@ -1801,7 +1796,7 @@ async fn connect_to_untrusted_peer(
     print_connected_peer(&remote, &remote_capabilities, options.input_mode)?;
     Ok(AuthenticatedSession {
         role: SessionRole::Client,
-        stream: ByteStream::new(tls_stream),
+        stream: tls_stream,
         trusted_reconnect: false,
         session_id: Uuid::parse_str(&request_id)?,
         remote,
@@ -1819,10 +1814,7 @@ pub(crate) struct SyncSessionOptions<'a> {
     pub(crate) audio_layout: audio::AudioLayout,
     pub(crate) input_mode: InputMode,
     pub(crate) input_options: InputRuntimeOptions,
-    pub(crate) input_inbox: Option<InputSocketInbox>,
-    pub(crate) input_session_id: Option<watch::Sender<Option<Uuid>>>,
-    pub(crate) input_socket_tx: Option<mpsc::Sender<InputSocketConnection>>,
-    pub(crate) input_routes: Option<Arc<InputRouteRegistry>>,
+    pub(crate) routes: Option<Routes>,
     pub(crate) clipboard_options: &'a crate::clipboard::ClipboardRuntimeOptions,
     pub(crate) transfer_limits: TransferLimits,
     pub(crate) control: RuntimeControl,
@@ -1888,19 +1880,16 @@ struct CapabilityTaskRuntime {
     audio_deadline: Option<Instant>,
     input_task: Option<tokio::task::JoinHandle<()>>,
     input_epoch: Option<CapabilityEpoch>,
-    pending_mux_input: Option<(Uuid, ByteStream, Instant)>,
     input_generation: Option<Uuid>,
+    input_connection: watch::Sender<InputConnectionState>,
     input_reset: Option<Arc<AtomicBool>>,
     input_role: Option<LocalInputRole>,
-    input_route: synly_core::transport::routing::ChannelRoute,
-    input_uses_mux: bool,
-    input_transport: Option<TransportKind>,
     input_requires_manual: bool,
-    input_blocked: Option<(CapabilityEpoch, Option<TransportKind>)>,
+    input_blocked: Option<CapabilityEpoch>,
 }
 
 impl CapabilityTaskRuntime {
-    fn new(clipboard_options: &crate::clipboard::ClipboardRuntimeOptions, role: SessionRole) -> Self {
+    fn new(clipboard_options: &crate::clipboard::ClipboardRuntimeOptions) -> Self {
         Self {
             clipboard: ClipboardCapabilityRuntime::new(clipboard_options),
             audio_task: None,
@@ -1909,12 +1898,11 @@ impl CapabilityTaskRuntime {
             audio_lan: None, audio_blocked: None, audio_deadline: None,
             input_task: None,
             input_epoch: None,
-            pending_mux_input: None,
             input_generation: None,
+            input_connection: watch::channel(InputConnectionState::Waiting).0,
             input_reset: None,
             input_role: None,
-            input_route: synly_core::transport::routing::ChannelRoute::new(synly_core::transport::routing::FunctionalChannel::Input, matches!(role, SessionRole::Host)),
-            input_uses_mux: false, input_transport: None, input_requires_manual: false, input_blocked: None,
+            input_requires_manual: false, input_blocked: None,
         }
     }
 
@@ -1929,38 +1917,21 @@ impl CapabilityTaskRuntime {
         self.audio_lan = None; self.audio_deadline = None;
     }
 
-    async fn stop_input(
-        &mut self,
-        input_session_id: Option<&watch::Sender<Option<Uuid>>>,
-        input_routes: Option<&Arc<InputRouteRegistry>>,
-    ) {
+    async fn stop_input(&mut self) {
         self.input_requires_manual |= self.input_task.is_some() || self.input_generation.is_some();
-        self.input_route.cancel();
-        if let Some(session_id) = input_session_id {
-            if let Some(route_id) = *session_id.borrow()
-                && let Some(routes) = input_routes
-            {
-                routes.remove(&route_id);
-            }
-            session_id.send_replace(None);
-        }
         if let Some(task) = self.input_task.take() {
             task.abort();
             let _ = task.await;
         }
         self.input_reset.take();
-        self.pending_mux_input.take();
+        self.input_connection.send_replace(InputConnectionState::Waiting);
         self.input_generation = None;
         self.input_epoch = None;
         self.input_role = None;
     }
 
-    async fn stop_all(
-        &mut self,
-        input_session_id: Option<&watch::Sender<Option<Uuid>>>,
-        input_routes: Option<&Arc<InputRouteRegistry>>,
-    ) {
-        self.stop_input(input_session_id, input_routes).await;
+    async fn stop_all(&mut self) {
+        self.stop_input().await;
         self.stop_audio().await;
         self.clipboard.stop_sender();
         self.clipboard.can_receive = false;
@@ -1970,18 +1941,13 @@ impl CapabilityTaskRuntime {
 struct CapabilityRefreshContext<'a> {
     pub(crate) session_role: SessionRole,
     pub(crate) peer_device_id: Uuid,
-    pub(crate) input_mux: Option<&'a synly_core::transport::generation::GenerationLane>,
-    pub(crate) input_transport: Option<TransportKind>,
     pub(crate) remote_socket_addr: Option<SocketAddr>,
     pub(crate) audio_master_secret: [u8; 32],
     pub(crate) audio_lan: Option<audio_path::LanAudioPath>,
     pub(crate) audio_layout: audio::AudioLayout,
     pub(crate) input_master_secret: [u8; 32],
     pub(crate) input_options: &'a InputRuntimeOptions,
-    pub(crate) input_inbox: Option<&'a InputSocketInbox>,
-    pub(crate) input_session_id: Option<&'a watch::Sender<Option<Uuid>>>,
-    pub(crate) input_socket_tx: Option<&'a mpsc::Sender<InputSocketConnection>>,
-    pub(crate) input_routes: Option<&'a Arc<InputRouteRegistry>>,
+    pub(crate) routes: Option<&'a Routes>,
     pub(crate) input_activity: &'a Arc<AtomicBool>,
     pub(crate) clipboard_hub: Option<&'a ClipboardHubHandle>,
     pub(crate) tx: &'a FrameSender,
@@ -2054,45 +2020,22 @@ async fn refresh_capability_tasks(
         .is_local_acknowledged()
         .then(|| negotiate_input(local.input_mode, remote.input_mode))
         .flatten()
-        .filter(|_| context.input_transport.is_some() && (context.remote_socket_addr.is_some() || context.input_mux.is_some()));
-    if runtime.input_blocked == Some((epoch, context.input_transport)) { return Ok(()); }
-    if runtime.input_epoch != Some(epoch) || runtime.input_role != input_role || runtime.input_uses_mux != context.input_mux.is_some() || runtime.input_transport != context.input_transport {
-        runtime
-            .stop_input(context.input_session_id, context.input_routes)
-            .await;
+        .filter(|_| context.remote_socket_addr.is_some());
+    if runtime.input_blocked == Some(epoch) { return Ok(()); }
+    if runtime.input_epoch != Some(epoch) || runtime.input_role != input_role {
+        runtime.stop_input().await;
         context.input_activity.store(false, Ordering::Release);
         runtime.input_epoch = Some(epoch);
         runtime.input_role = input_role;
-        runtime.input_uses_mux = context.input_mux.is_some();
-        runtime.input_transport = context.input_transport;
         runtime.input_blocked = None;
         if let Some(local_role) = input_role
             && matches!(context.session_role, SessionRole::Host)
         {
-            if let Some(lane) = context.input_mux {
-                let generation = Uuid::new_v4();
-                runtime.pending_mux_input = Some((generation, lane.lease(generation)?, Instant::now() + Duration::from_secs(10)));
-                runtime.input_generation = Some(generation);
-                let route_epoch = runtime.input_route.begin(context.input_transport)?;
-                let message = runtime.input_route.quiesced(route_epoch)?;
-                context.tx.send(Frame::Control(ControlMessage::InputPath { epoch, generation, message })).await?;
-                return Ok(());
-            }
             let channel = InputHostChannel::create()?;
             let session_id = channel.offer().session_id;
             let offer = channel.offer().clone();
-            let inbox = context
-                .input_inbox
-                .cloned()
-                .context("输入协商成功但 host 未提供辅助连接队列")?;
-            let session_id_tx = context
-                .input_session_id
-                .context("输入协商成功但 host 未提供会话路由")?;
-            session_id_tx.send_replace(Some(session_id));
-            if let (Some(routes), Some(socket_tx)) = (context.input_routes, context.input_socket_tx)
-            {
-                routes.insert(session_id, socket_tx.clone());
-            }
+            let inbox = context.routes.context("host 缺少辅助连接路由表")?.register(session_id)?;
+            runtime.input_generation = Some(session_id);
             context
                 .tx
                 .send(Frame::Control(ControlMessage::InputChannelOffer {
@@ -2107,7 +2050,7 @@ async fn refresh_capability_tasks(
             let signals = InputSessionSignals::with_reset(
                 Some(Arc::clone(context.input_activity)),
                 Some(Arc::clone(&reset)),
-            );
+            ).report_to(runtime.input_connection.clone());
             let require_manual = runtime.input_requires_manual;
             let task = tokio::spawn(async move {
                 if let Err(err) = input::run_input_session_with_gate(
@@ -2192,19 +2135,24 @@ pub(crate) async fn run_sync_session(
         "同步会话已开始"
     );
 
-    let (channels, _mux) = synly_core::transport::mux::open(session.stream);
-    let (input, _input_guard) = synly_core::transport::generation::open(channels.input);
-    let input_mux = Some(input);
-    let input_transport = Some(TransportKind::Lan);
+    let clipboard_link = match &session.stream {
+        TlsStream::Server(stream) => ClipboardLink::host(
+            options.routes.as_ref().context("host 缺少剪贴板连接路由表")?,
+            crypto::clipboard_server(stream)?,
+        )?,
+        TlsStream::Client(stream) => ClipboardLink::client(
+            session.remote_socket_addr.context("缺少主控制连接的对端地址")?,
+            crypto::clipboard_client(stream)?,
+        ),
+    };
     let mut reported_transport_status = None;
     let mut input_reconfirm_announced = false;
     let capability_profile = options.capability_profile;
     let has_lan = session.remote_socket_addr.is_some();
-    let has_mux_input = input_mux.is_some();
     let apply_capabilities = |capabilities| {
         let mut capabilities = capability_profile.apply(capabilities);
         if !has_lan { capabilities.audio_mode = AudioMode::Off; }
-        if !has_lan && !has_mux_input { capabilities.input_mode = InputMode::Off; }
+        if !has_lan { capabilities.input_mode = InputMode::Off; }
         capabilities
     };
     let initial_local_capabilities = apply_capabilities(RuntimeCapabilities {
@@ -2259,7 +2207,9 @@ pub(crate) async fn run_sync_session(
         "运行时能力协商完成"
     );
 
-    let (tx, mut incoming_frames, frame_io) = synly_core::transport::frames::open(channels.control, Some(channels.clipboard), options.transfer_limits);
+    let (tx, mut incoming_frames, frame_io) = synly_core::transport::frames::open_lan(
+        ByteStream::new(session.stream), clipboard_link, options.transfer_limits,
+    );
     let (tx, clipboard_sender_guard) = tx.reliable_clipboard();
     let mut session_tasks = SessionTaskAbortGuard::default();
     if let Some(hub) = options.clipboard_hub.clone() {
@@ -2278,29 +2228,21 @@ pub(crate) async fn run_sync_session(
     }
 
     let audio_lan = audio_path::select(remote_socket_addr, session.session_id);
-    let mut capability_runtime = CapabilityTaskRuntime::new(options.clipboard_options, session.role);
+    let base = CapabilityRefreshContext {
+        session_role: session.role, peer_device_id: session.remote.device_id, remote_socket_addr,
+        audio_master_secret, audio_lan, audio_layout: options.audio_layout,
+        input_master_secret, input_options: &options.input_options,
+        routes: options.routes.as_ref(), input_activity: &input_activity,
+        clipboard_hub: options.clipboard_hub.as_ref(), tx: &tx,
+    };
+    let mut capability_runtime = CapabilityTaskRuntime::new(options.clipboard_options);
+    let mut input_connection = capability_runtime.input_connection.subscribe();
+    let mut clipboard_connection = frame_io.clipboard_status();
     refresh_capability_tasks(
         &capability_state,
         &mut capability_runtime,
         &mut session_tasks,
-        CapabilityRefreshContext {
-            session_role: session.role,
-            peer_device_id: session.remote.device_id,
-            input_mux: input_mux.as_ref(), input_transport,
-            remote_socket_addr,
-            audio_master_secret,
-            audio_lan,
-            audio_layout: options.audio_layout,
-            input_master_secret,
-            input_options: &input_options,
-            input_inbox: options.input_inbox.as_ref(),
-            input_session_id: options.input_session_id.as_ref(),
-            input_socket_tx: options.input_socket_tx.as_ref(),
-            input_routes: options.input_routes.as_ref(),
-            input_activity: &input_activity,
-            clipboard_hub: options.clipboard_hub.as_ref(),
-            tx: &tx,
-        },
+        CapabilityRefreshContext { input_options: &input_options, ..base },
     )
     .await?;
     let peer_summary = RuntimePeerSummary {
@@ -2329,24 +2271,7 @@ pub(crate) async fn run_sync_session(
             &capability_state,
             &mut capability_runtime,
             &mut session_tasks,
-            CapabilityRefreshContext {
-                session_role: session.role,
-                peer_device_id: session.remote.device_id,
-                input_mux: input_mux.as_ref(), input_transport,
-            remote_socket_addr,
-                audio_master_secret,
-                audio_lan,
-                audio_layout: options.audio_layout,
-                input_master_secret,
-                input_options: &input_options,
-                input_inbox: options.input_inbox.as_ref(),
-                input_session_id: options.input_session_id.as_ref(),
-                input_socket_tx: options.input_socket_tx.as_ref(),
-                input_routes: options.input_routes.as_ref(),
-                input_activity: &input_activity,
-                clipboard_hub: options.clipboard_hub.as_ref(),
-                tx: &tx,
-            },
+            CapabilityRefreshContext { input_options: &input_options, ..base },
         )
         .await?;
         report_capability_state(&options.control, &peer_summary, &capability_state);
@@ -2354,24 +2279,22 @@ pub(crate) async fn run_sync_session(
 
     let mut clipboard_delivery = clipboard_delivery::Delivery::default();
     let disconnected = loop {
-        refresh_capability_tasks(&capability_state, &mut capability_runtime, &mut session_tasks, CapabilityRefreshContext {
-            session_role: session.role, peer_device_id: session.remote.device_id, input_mux: input_mux.as_ref(), input_transport, remote_socket_addr,
-            audio_master_secret, audio_lan, audio_layout: options.audio_layout, input_master_secret, input_options: &input_options,
-            input_inbox: options.input_inbox.as_ref(), input_session_id: options.input_session_id.as_ref(),
-            input_socket_tx: options.input_socket_tx.as_ref(), input_routes: options.input_routes.as_ref(),
-            input_activity: &input_activity, clipboard_hub: options.clipboard_hub.as_ref(), tx: &tx,
-        }).await?;
+        refresh_capability_tasks(&capability_state, &mut capability_runtime, &mut session_tasks, CapabilityRefreshContext { input_options: &input_options, ..base }).await?;
         let audio_deadline = capability_runtime.audio_deadline;
         // 手动激活门槛只约束正在遥控对端的那台机器: 被控端从不读取这个门槛, 也没有热键要求,
         // 因此被控端既不提醒, 也不在状态栏显示确认提示, 避免给出无法照做的指引.
-        let input_reconfirm_required = matches!(capability_runtime.input_role, Some(LocalInputRole::Send)) && capability_runtime.input_requires_manual;
+        let input_state = *input_connection.borrow_and_update();
+        let input_running = matches!(input_state, InputConnectionState::Ready { .. });
+        let input_reconfirm_required = matches!(capability_runtime.input_role, Some(LocalInputRole::Send))
+            && matches!(input_state, InputConnectionState::Ready { require_manual: true });
         let status = crate::runtime_control::TransportStatus {
-            input_running: capability_runtime.input_task.is_some(),
+            input_running,
             clipboard_enabled: capability_runtime.clipboard.can_receive || capability_runtime.clipboard.can_send,
+            clipboard_connected: *clipboard_connection.borrow_and_update(),
             audio_running: capability_runtime.audio_task.is_some(), audio_waiting: capability_runtime.audio_deadline.is_some(),
             audio_failed: capability_runtime.audio_blocked == Some((capability_state.epoch(), audio_lan)),
             audio_unavailable: audio_lan.is_none() && resolve_audio_plan(session.role, capability_state.effective_local().audio_mode, capability_state.effective_remote().audio_mode).is_some(),
-            switching: capability_runtime.pending_mux_input.is_some(),
+            switching: capability_runtime.input_role.is_some() && !input_running,
             failed: capability_runtime.input_blocked.is_some(),
             requires_manual_activation: input_reconfirm_required,
             // 运行时选项里保存的是已解析的 Hotkey, 界面需要可读文本.
@@ -2395,6 +2318,11 @@ pub(crate) async fn run_sync_session(
         let clipboard_ready = clipboard_delivery.ready();
         let frame = tokio::select! {
             biased;
+            _ = input_connection.changed() => continue,
+            changed = clipboard_connection.changed() => {
+                changed.context("剪贴板连接任务意外结束")?;
+                continue;
+            }
             result = audio_path::finish(&mut capability_runtime.audio_task) => {
                 if let Err(error) = result { tracing::warn!(error = %error, "音频 LAN 任务结束"); }
                 if let Some(message) = audio_path::fail(&mut capability_runtime).await { tx.send(Frame::Control(message)).await?; } continue;
@@ -2404,12 +2332,7 @@ pub(crate) async fn run_sync_session(
             }
             receipt = clipboard_delivery.receipt() => { tx.send(Frame::Control(receipt)).await?; continue; }
             _ = shutdown.cancelled() => {
-                capability_runtime
-                    .stop_all(
-                        options.input_session_id.as_ref(),
-                        options.input_routes.as_ref(),
-                    )
-                    .await;
+                capability_runtime.stop_all().await;
                 tx.send(Frame::Control(ControlMessage::Goodbye)).await?;
                 break false;
             }
@@ -2418,12 +2341,7 @@ pub(crate) async fn run_sync_session(
                     token.cancelled().await;
                 }
             }, if session_shutdown.is_some() => {
-                capability_runtime
-                    .stop_all(
-                        options.input_session_id.as_ref(),
-                        options.input_routes.as_ref(),
-                    )
-                    .await;
+                capability_runtime.stop_all().await;
                 tx.send(Frame::Control(ControlMessage::Goodbye)).await?;
                 break false;
             }
@@ -2447,24 +2365,7 @@ pub(crate) async fn run_sync_session(
                         &capability_state,
                         &mut capability_runtime,
                         &mut session_tasks,
-                        CapabilityRefreshContext {
-                            session_role: session.role,
-                            peer_device_id: session.remote.device_id,
-                            input_mux: input_mux.as_ref(), input_transport,
-            remote_socket_addr,
-                            audio_master_secret,
-                            audio_lan,
-                            audio_layout: options.audio_layout,
-                            input_master_secret,
-                            input_options: &input_options,
-                            input_inbox: options.input_inbox.as_ref(),
-                            input_session_id: options.input_session_id.as_ref(),
-                            input_socket_tx: options.input_socket_tx.as_ref(),
-                            input_routes: options.input_routes.as_ref(),
-                            input_activity: &input_activity,
-                            clipboard_hub: options.clipboard_hub.as_ref(),
-                            tx: &tx,
-                        },
+                        CapabilityRefreshContext { input_options: &input_options, ..base },
                     )
                     .await?;
                     report_capability_state(&options.control, &peer_summary, &capability_state);
@@ -2506,24 +2407,7 @@ pub(crate) async fn run_sync_session(
                         &capability_state,
                         &mut capability_runtime,
                         &mut session_tasks,
-                        CapabilityRefreshContext {
-                            session_role: session.role,
-                            peer_device_id: session.remote.device_id,
-                            input_mux: input_mux.as_ref(), input_transport,
-            remote_socket_addr,
-                            audio_master_secret,
-                            audio_lan,
-                            audio_layout: options.audio_layout,
-                            input_master_secret,
-                            input_options: &input_options,
-                            input_inbox: options.input_inbox.as_ref(),
-                            input_session_id: options.input_session_id.as_ref(),
-                            input_socket_tx: options.input_socket_tx.as_ref(),
-                            input_routes: options.input_routes.as_ref(),
-                            input_activity: &input_activity,
-                            clipboard_hub: options.clipboard_hub.as_ref(),
-                            tx: &tx,
-                        },
+                        CapabilityRefreshContext { input_options: &input_options, ..base },
                     )
                     .await?;
                     report_capability_state(&options.control, &peer_summary, &capability_state);
@@ -2536,34 +2420,12 @@ pub(crate) async fn run_sync_session(
                 }
                 continue;
             }
-            _ = wait_for_capability_ack(capability_runtime.pending_mux_input.as_ref().map(|pending| pending.2)) => {
-                input_route::fail(&mut capability_runtime, &capability_state, CapabilityRefreshContext {
-                    session_role: session.role, peer_device_id: session.remote.device_id, input_mux: input_mux.as_ref(), input_transport, remote_socket_addr,
-                    audio_master_secret, audio_lan, audio_layout: options.audio_layout, input_master_secret, input_options: &input_options,
-                    input_inbox: options.input_inbox.as_ref(), input_session_id: options.input_session_id.as_ref(),
-                    input_socket_tx: options.input_socket_tx.as_ref(), input_routes: options.input_routes.as_ref(),
-                    input_activity: &input_activity, clipboard_hub: options.clipboard_hub.as_ref(), tx: &tx,
-                }, true).await?;
-                continue;
-            }
             _ = input_route::task_finished(&mut capability_runtime.input_task) => {
                 if capability_runtime.input_reset.take().is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    input_route::reset(&mut capability_runtime, &capability_state, &mut session_tasks, CapabilityRefreshContext {
-                        session_role: session.role, peer_device_id: session.remote.device_id, input_mux: input_mux.as_ref(), input_transport, remote_socket_addr,
-                        audio_master_secret, audio_lan, audio_layout: options.audio_layout, input_master_secret, input_options: &input_options,
-                        input_inbox: options.input_inbox.as_ref(), input_session_id: options.input_session_id.as_ref(),
-                        input_socket_tx: options.input_socket_tx.as_ref(), input_routes: options.input_routes.as_ref(),
-                        input_activity: &input_activity, clipboard_hub: options.clipboard_hub.as_ref(), tx: &tx,
-                    }, true).await?;
+                    input_route::reset(&mut capability_runtime, &capability_state, &mut session_tasks, CapabilityRefreshContext { input_options: &input_options, ..base }, true).await?;
                     input_reconfirm_announced = false;
                 } else {
-                    input_route::fail(&mut capability_runtime, &capability_state, CapabilityRefreshContext {
-                        session_role: session.role, peer_device_id: session.remote.device_id, input_mux: input_mux.as_ref(), input_transport, remote_socket_addr,
-                        audio_master_secret, audio_lan, audio_layout: options.audio_layout, input_master_secret, input_options: &input_options,
-                        input_inbox: options.input_inbox.as_ref(), input_session_id: options.input_session_id.as_ref(),
-                        input_socket_tx: options.input_socket_tx.as_ref(), input_routes: options.input_routes.as_ref(),
-                        input_activity: &input_activity, clipboard_hub: options.clipboard_hub.as_ref(), tx: &tx,
-                    }, true).await?;
+                    input_route::fail(&mut capability_runtime, &capability_state, CapabilityRefreshContext { input_options: &input_options, ..base }, true).await?;
                 }
                 continue;
             }
@@ -2592,24 +2454,7 @@ pub(crate) async fn run_sync_session(
                         &capability_state,
                         &mut capability_runtime,
                         &mut session_tasks,
-                        CapabilityRefreshContext {
-                            session_role: session.role,
-                            peer_device_id: session.remote.device_id,
-                            input_mux: input_mux.as_ref(), input_transport,
-            remote_socket_addr,
-                            audio_master_secret,
-                            audio_lan,
-                            audio_layout: options.audio_layout,
-                            input_master_secret,
-                            input_options: &input_options,
-                            input_inbox: options.input_inbox.as_ref(),
-                            input_session_id: options.input_session_id.as_ref(),
-                            input_socket_tx: options.input_socket_tx.as_ref(),
-                            input_routes: options.input_routes.as_ref(),
-                            input_activity: &input_activity,
-                            clipboard_hub: options.clipboard_hub.as_ref(),
-                            tx: &tx,
-                        },
+                        CapabilityRefreshContext { input_options: &input_options, ..base },
                     )
                     .await?;
                 }
@@ -2622,64 +2467,24 @@ pub(crate) async fn run_sync_session(
                         &capability_state,
                         &mut capability_runtime,
                         &mut session_tasks,
-                        CapabilityRefreshContext {
-                            session_role: session.role,
-                            peer_device_id: session.remote.device_id,
-                            input_mux: input_mux.as_ref(), input_transport,
-            remote_socket_addr,
-                            audio_master_secret,
-                            audio_lan,
-                            audio_layout: options.audio_layout,
-                            input_master_secret,
-                            input_options: &input_options,
-                            input_inbox: options.input_inbox.as_ref(),
-                            input_session_id: options.input_session_id.as_ref(),
-                            input_socket_tx: options.input_socket_tx.as_ref(),
-                            input_routes: options.input_routes.as_ref(),
-                            input_activity: &input_activity,
-                            clipboard_hub: options.clipboard_hub.as_ref(),
-                            tx: &tx,
-                        },
+                        CapabilityRefreshContext { input_options: &input_options, ..base },
                     )
                     .await?;
                     report_capability_state(&options.control, &peer_summary, &capability_state);
                 }
             }
-            Frame::Control(ControlMessage::InputPath { epoch, generation, message }) => {
-                input_route::receive(epoch, generation, message, &capability_state, &mut capability_runtime, &mut session_tasks, CapabilityRefreshContext {
-                    session_role: session.role, peer_device_id: session.remote.device_id, input_mux: input_mux.as_ref(), input_transport, remote_socket_addr,
-                    audio_master_secret, audio_lan, audio_layout: options.audio_layout, input_master_secret, input_options: &input_options,
-                    input_inbox: options.input_inbox.as_ref(), input_session_id: options.input_session_id.as_ref(),
-                    input_socket_tx: options.input_socket_tx.as_ref(), input_routes: options.input_routes.as_ref(),
-                    input_activity: &input_activity, clipboard_hub: options.clipboard_hub.as_ref(), tx: &tx,
-                }).await?;
-            }
-            Frame::Control(ControlMessage::InputReset { epoch }) => {
-                if capability_state.current_epoch(epoch) {
-                    input_route::reset(&mut capability_runtime, &capability_state, &mut session_tasks, CapabilityRefreshContext {
-                        session_role: session.role, peer_device_id: session.remote.device_id, input_mux: input_mux.as_ref(), input_transport, remote_socket_addr,
-                        audio_master_secret, audio_lan, audio_layout: options.audio_layout, input_master_secret, input_options: &input_options,
-                        input_inbox: options.input_inbox.as_ref(), input_session_id: options.input_session_id.as_ref(),
-                        input_socket_tx: options.input_socket_tx.as_ref(), input_routes: options.input_routes.as_ref(),
-                        input_activity: &input_activity, clipboard_hub: options.clipboard_hub.as_ref(), tx: &tx,
-                    }, false).await?;
+            Frame::Control(ControlMessage::InputReset { epoch, generation }) => {
+                if capability_state.current_epoch(epoch) && capability_runtime.input_generation == Some(generation) {
+                    input_route::reset(&mut capability_runtime, &capability_state, &mut session_tasks, CapabilityRefreshContext { input_options: &input_options, ..base }, false).await?;
                     input_reconfirm_announced = false;
                 }
             }
             Frame::Control(ControlMessage::InputPathFailed { epoch, generation }) => {
                 if capability_state.current_epoch(epoch) && capability_runtime.input_generation == Some(generation) {
-                    input_route::fail(&mut capability_runtime, &capability_state, CapabilityRefreshContext {
-                        session_role: session.role, peer_device_id: session.remote.device_id, input_mux: input_mux.as_ref(), input_transport, remote_socket_addr,
-                        audio_master_secret, audio_lan, audio_layout: options.audio_layout, input_master_secret, input_options: &input_options,
-                        input_inbox: options.input_inbox.as_ref(), input_session_id: options.input_session_id.as_ref(),
-                        input_socket_tx: options.input_socket_tx.as_ref(), input_routes: options.input_routes.as_ref(),
-                        input_activity: &input_activity, clipboard_hub: options.clipboard_hub.as_ref(), tx: &tx,
-                    }, false).await?;
+                    input_route::fail(&mut capability_runtime, &capability_state, CapabilityRefreshContext { input_options: &input_options, ..base }, false).await?;
                 }
             }
-            Frame::Control(ControlMessage::InputMuxOffer { .. } | ControlMessage::InputMuxReady { .. }) => { bail!("不再接受未经四阶段提交的输入复用协商"); }
             Frame::Control(ControlMessage::InputChannelOffer { epoch, offer }) => {
-                if input_transport != Some(TransportKind::Lan) || input_mux.is_some() { continue; }
                 if !capability_state.current_epoch(epoch) {
                     tracing::debug!(?epoch, current = ?capability_state.epoch(), "忽略过期输入辅助通道");
                     continue;
@@ -2697,16 +2502,21 @@ pub(crate) async fn run_sync_session(
                     tracing::debug!(?epoch, "忽略未协商的输入辅助通道");
                     continue;
                 };
-                if capability_runtime.input_task.is_some() {
-                    bail!("当前 capability epoch 收到重复输入辅助通道 offer");
+                if !capability_state.is_local_acknowledged() || offer.session_id.is_nil() {
+                    bail!("输入连接未完成能力确认或缺少有效标识");
                 }
+                if capability_runtime.input_task.is_some() || capability_runtime.input_blocked == Some(epoch) {
+                    tracing::debug!(?epoch, "忽略重复或已暂停的输入连接请求");
+                    continue;
+                }
+                capability_runtime.input_generation = Some(offer.session_id);
                 let mut task_input_options = input_options.clone();
                 task_input_options.mode = local.input_mode;
                 let reset = Arc::new(AtomicBool::new(false));
                 let signals = InputSessionSignals::with_reset(
                     Some(Arc::clone(&input_activity)),
                     Some(Arc::clone(&reset)),
-                );
+                ).report_to(capability_runtime.input_connection.clone());
                 let require_manual = capability_runtime.input_requires_manual;
                 let task = tokio::spawn(async move {
                     if let Err(err) = input::run_input_session_with_gate(
@@ -2765,12 +2575,7 @@ pub(crate) async fn run_sync_session(
         hub.set_receive_enabled(session.remote.device_id, false);
         hub.unsubscribe(session.remote.device_id);
     }
-    capability_runtime
-        .stop_all(
-            options.input_session_id.as_ref(),
-            options.input_routes.as_ref(),
-        )
-        .await;
+    capability_runtime.stop_all().await;
     drop(clipboard_sender_guard);
     drop(tx);
     match frame_io.finish().await {

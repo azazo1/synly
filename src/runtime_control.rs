@@ -44,6 +44,7 @@ pub struct RuntimePeerSummary {
 pub struct TransportStatus {
     pub input_running: bool,
     pub clipboard_enabled: bool,
+    pub clipboard_connected: bool,
     pub audio_running: bool,
     pub audio_waiting: bool,
     pub audio_failed: bool,
