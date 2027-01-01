@@ -742,7 +742,7 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_synly_core_fn_method_fficlienthandle_cancel_pin(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    external fun uniffi_synly_core_fn_method_fficlienthandle_confirm_clipboard(`ptr`: Long,`deliveryId`: RustBuffer.ByValue,`success`: Byte,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_synly_core_fn_method_fficlienthandle_confirm_clipboard(`ptr`: Long,`deliveryId`: RustBuffer.ByValue,`success`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_synly_core_fn_method_fficlienthandle_send_clipboard(`ptr`: Long,`text`: RustBuffer.ByValue,`html`: RustBuffer.ByValue,`imagePng`: RustBuffer.ByValue,`files`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1410,7 +1410,7 @@ public interface FfiClientHandleInterface {
     fun `cancelPin`()
     
     fun `confirmClipboard`(`deliveryId`: kotlin.String, `success`: kotlin.Boolean)
-
+    
     fun `sendClipboard`(`text`: kotlin.String?, `html`: kotlin.String?, `imagePng`: kotlin.ByteArray?, `files`: List<FfiClipboardFile>)
     
     fun `setClipboardMode`(`mode`: FfiClipboardMode)
@@ -1537,7 +1537,7 @@ open class FfiClientHandle: Disposable, AutoCloseable, FfiClientHandleInterface
 
     
     @Throws(FfiException::class)override fun `confirmClipboard`(`deliveryId`: kotlin.String, `success`: kotlin.Boolean)
-        =
+        = 
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_synly_core_fn_method_fficlienthandle_confirm_clipboard(
@@ -1545,7 +1545,10 @@ open class FfiClientHandle: Disposable, AutoCloseable, FfiClientHandleInterface
         FfiConverterString.lower(`deliveryId`),FfiConverterBoolean.lower(`success`),_status)
 }
     }
+    
+    
 
+    
     @Throws(FfiException::class)override fun `sendClipboard`(`text`: kotlin.String?, `html`: kotlin.String?, `imagePng`: kotlin.ByteArray?, `files`: List<FfiClipboardFile>)
         = 
     callWithHandle {
@@ -1738,7 +1741,7 @@ public object FfiConverterTypeFfiClientConfig: FfiConverterRustBuffer<FfiClientC
 
 data class FfiClientTarget (
     var `relay`: FfiRelayConfig?
-    ,
+    , 
     var `addresses`: List<kotlin.String>
     , 
     var `port`: kotlin.UShort
@@ -2041,11 +2044,17 @@ public object FfiConverterTypeFfiDiscoveryConfig: FfiConverterRustBuffer<FfiDisc
 
 data class FfiRelayConfig (
     var `serverUrl`: kotlin.String
-    ,
+    , 
     var `group`: kotlin.String
-    ,
+    , 
     var `bearerToken`: kotlin.String
+    
 ){
+    
+
+    
+
+    
     companion object
 }
 
@@ -2176,8 +2185,8 @@ sealed class FfiClientEvent {
         val `remote`: uniffi.synly_core.FfiDeviceIdentity, 
         val `clientToHost`: kotlin.Boolean, 
         val `hostToClient`: kotlin.Boolean, 
-        val `remoteCapabilitiesSummary`: kotlin.String,
-        val `remoteAddress`: kotlin.String?,
+        val `remoteCapabilitiesSummary`: kotlin.String, 
+        val `remoteAddress`: kotlin.String?, 
         val `remotePort`: kotlin.UShort?) : FfiClientEvent()
         
     {
@@ -2187,15 +2196,17 @@ sealed class FfiClientEvent {
     }
     
     data class ClipboardDirectionsChanged(
-        val `clientToHost`: kotlin.Boolean,
+        val `clientToHost`: kotlin.Boolean, 
         val `hostToClient`: kotlin.Boolean) : FfiClientEvent()
-
+        
     {
+        
+
         companion object
     }
-
+    
     data class ClipboardReceived(
-        val `deliveryId`: kotlin.String?,
+        val `deliveryId`: kotlin.String?, 
         val `text`: kotlin.String?, 
         val `html`: kotlin.String?, 
         val `imagePng`: kotlin.ByteArray?, 
@@ -3047,3 +3058,5 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
     )
     }
     
+
+
