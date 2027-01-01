@@ -10,7 +10,7 @@ async fn start() -> RelayConfig {
     let prefix = "/path1/path2/synly";
     let app = axum::Router::new().nest(prefix, app);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let server_url = format!("http://{}{prefix}/", listener.local_addr().unwrap());
+    let server_url = format!("http://localhost:{}{prefix}/", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     RelayConfig { server_url, bearer_token: TOKEN.into() }
 }
@@ -26,9 +26,6 @@ async fn authenticated_discovery_and_directed_join() {
     wrong.bearer_token = "test-bearer-token-2".into();
     assert!(wrong.browse().await.is_err());
     assert!(wrong.register(&host(1)).await.is_err());
-    let mut plain = config.clone();
-    plain.server_url = "http://example.org".into();
-    assert!(plain.validate().is_err());
     assert!(!format!("{config:?}").contains(TOKEN));
     assert!(config.browse().await.unwrap().is_empty());
 

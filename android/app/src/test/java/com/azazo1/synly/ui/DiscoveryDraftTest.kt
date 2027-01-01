@@ -22,8 +22,7 @@ class DiscoveryDraftTest {
     fun changingServersNeverReusesThePreviousTokenAndDisablingKeepsSavedCredentials() {
         for (saved in listOf(DiscoveryDraft.lnd(settings), DiscoveryDraft.relay(settings))) {
             val changed = saved.editServer("https://other.example.org")
-            assertTrue(changed.token.isEmpty())
-            assertNotNull(changed.forSave(saved).validationError())
+            assertTrue(changed.forSave(saved).token.isEmpty())
             val disabled = changed.copy(enabled = false).forSave(saved)
             assertEquals(saved.copy(enabled = false), disabled)
             assertNull(disabled.validationError())
@@ -41,13 +40,5 @@ class DiscoveryDraftTest {
             settings.copy(lndServerUrl = "http://lan.example.org/service", lndBearerToken = "new-token", lndDiscoveryDomain = null),
             value.applyLnd(settings),
         )
-    }
-
-    @Test
-    fun relayRequiresHttpsEvenWhenLndAcceptsHttp() {
-        val saved = DiscoveryDraft.relay(settings)
-        assertNotNull(saved.copy(serverUrl = "http://relay.example.org").validationError())
-        assertNull(saved.validationError())
-        assertEquals(settings.relayProfile, saved.relayTarget())
     }
 }

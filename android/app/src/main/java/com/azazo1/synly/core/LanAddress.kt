@@ -1,6 +1,7 @@
 package com.azazo1.synly.core
 
 import uniffi.synly_core.FfiDiscoveredPeer
+import uniffi.synly_core.FfiRelayConfig
 
 internal fun FfiDiscoveredPeer.toTarget(cachedName: String? = null) = SynlyTarget(
     addresses, port.toInt(), deviceId, peerDeviceName = deviceName.takeIf(String::isNotBlank) ?: cachedName,
@@ -31,17 +32,7 @@ data class RelayTarget(val serverUrl: String, val bearerToken: String) {
     fun host(deviceId: String, deviceName: String? = null) =
         SynlyTarget(emptyList(), 0, deviceId, this, deviceName?.takeIf(String::isNotBlank))
 
-    fun validationError(): String? {
-        val uri = runCatching { java.net.URI(serverUrl) }.getOrNull()
-        return when {
-            uri == null || uri.scheme != "https" || uri.host == null || uri.rawUserInfo != null ||
-                uri.rawQuery != null || uri.rawFragment != null || uri.port == 0 || uri.port > 65535 ->
-                "请填写 HTTPS 服务地址, 如 https://example.com/synly"
-            bearerToken.length !in 16..512 || !Regex("[A-Za-z0-9._~+/-]{16,}=*").matches(bearerToken) ->
-                "请填写服务器的 Bearer Token, 不含 Bearer 前缀"
-            else -> null
-        }
-    }
+    internal fun toFfi() = FfiRelayConfig(serverUrl, bearerToken)
 }
 
 // 局域网直连仅接收 IPv4, 在保存目标并启动服务前完成校验.

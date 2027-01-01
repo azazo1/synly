@@ -3,6 +3,7 @@ package com.azazo1.synly.ui
 import com.azazo1.synly.core.RelayTarget
 import com.azazo1.synly.core.SynlySettings
 import java.net.URI
+import uniffi.synly_core.relayConfigError
 
 internal enum class DiscoveryKind { LND, RELAY }
 
@@ -25,7 +26,7 @@ internal data class DiscoveryDraft(
 
     fun validationError(): String? {
         if (!enabled) return null
-        if (kind == DiscoveryKind.RELAY) return RelayTarget(serverUrl, token).validationError()
+        if (kind == DiscoveryKind.RELAY) return relayConfigError(RelayTarget(serverUrl, token).toFfi())
         val uri = runCatching { URI(serverUrl) }.getOrNull()
         return when {
             uri == null || uri.scheme?.lowercase() !in listOf("http", "https") || uri.host == null ||

@@ -696,6 +696,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_synly_core_checksum_func_parse_human_bytes(
     ): Int
+    external fun uniffi_synly_core_checksum_func_relay_config_error(
+    ): Int
     external fun uniffi_synly_core_checksum_func_start_client(
     ): Int
     external fun uniffi_synly_core_checksum_method_fficlienthandle_cancel_pin(
@@ -778,6 +780,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_synly_core_fn_func_parse_human_bytes(`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
+    external fun uniffi_synly_core_fn_func_relay_config_error(`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_synly_core_fn_func_start_client(`config`: RustBuffer.ByValue,`target`: RustBuffer.ByValue,`listener`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     external fun ffi_synly_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -921,6 +925,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_synly_core_checksum_func_parse_human_bytes() != 9760) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_synly_core_checksum_func_relay_config_error() != 64669) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_synly_core_checksum_func_start_client() != 26905) {
@@ -3151,6 +3158,19 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
     UniffiLib.uniffi_synly_core_fn_func_parse_human_bytes(
     
         FfiConverterString.lower(`input`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * 仅校验中转配置, 不连接服务器. 与桌面端和实际请求共用同一套规则.
+         */ fun `relayConfigError`(`config`: FfiRelayConfig): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_synly_core_fn_func_relay_config_error(
+    
+        FfiConverterTypeFfiRelayConfig.lower(`config`),_status)
 }
     )
     }

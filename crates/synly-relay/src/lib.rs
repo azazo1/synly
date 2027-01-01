@@ -72,7 +72,7 @@ impl RelayConfig {
             valid_token(&self.bearer_token),
             "中转 Bearer Token 格式不正确"
         );
-        let url = Url::parse(&self.server_url).context("中转地址无效")?;
+        let url = Url::parse(&self.server_url).context("请填写有效的 HTTP 或 HTTPS 中转地址")?;
         ensure!(
             url.username().is_empty()
                 && url.password().is_none()
@@ -81,10 +81,8 @@ impl RelayConfig {
             "中转地址不能包含用户信息, 查询参数或片段"
         );
         ensure!(
-            url.scheme() == "https"
-                || (url.scheme() == "http"
-                    && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))),
-            "中转必须使用 HTTPS, 仅本机回环地址允许 HTTP"
+            matches!(url.scheme(), "http" | "https") && url.has_host() && url.port() != Some(0),
+            "请填写有效的 HTTP 或 HTTPS 中转地址"
         );
         Ok(url)
     }

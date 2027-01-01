@@ -17,7 +17,6 @@ import uniffi.synly_core.FfiClientHandle
 import uniffi.synly_core.FfiClientListener
 import uniffi.synly_core.FfiClientState
 import uniffi.synly_core.FfiClientTarget
-import uniffi.synly_core.FfiRelayConfig
 import uniffi.synly_core.FfiClipboardFile
 import uniffi.synly_core.FfiClipboardMode
 import uniffi.synly_core.FfiDiscoveryConfig
@@ -165,7 +164,7 @@ object SynlyEngine {
             discovery = discoveryConfig(settings),
         )
         val ffiTarget = FfiClientTarget(
-            relay = target.relay?.let { FfiRelayConfig(it.serverUrl, it.bearerToken) },
+            relay = target.relay?.toFfi(),
             addresses = target.addresses,
             port = target.port.toUShort(),
             peerDeviceId = target.peerDeviceId,
@@ -268,7 +267,7 @@ object SynlyEngine {
         return browseDevices(discoveryConfig(settings), timeoutMs.toULong())
     }
 
-    fun discoverRelay(relay: RelayTarget) = browseRelayHosts(FfiRelayConfig(relay.serverUrl, relay.bearerToken))
+    fun discoverRelay(relay: RelayTarget) = browseRelayHosts(relay.toFfi())
 
     fun wouldDisconnectRelay(relay: RelayTarget?, enabled: Boolean): Boolean {
         val active = currentTarget?.relay ?: return false

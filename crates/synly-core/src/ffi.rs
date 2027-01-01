@@ -284,6 +284,15 @@ impl From<FfiRelayConfig> for crate::relay::RelayConfig {
     }
 }
 
+/// 仅校验中转配置, 不连接服务器. 与桌面端和实际请求共用同一套规则.
+#[uniffi::export]
+pub fn relay_config_error(config: FfiRelayConfig) -> Option<String> {
+    crate::relay::RelayConfig::from(config)
+        .validate()
+        .err()
+        .map(|error| error.to_string())
+}
+
 #[derive(uniffi::Record)]
 pub struct FfiRelayHost {
     pub device_id: String,

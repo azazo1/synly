@@ -60,7 +60,7 @@ internal fun DiscoverySettings(
                 OutlinedTextField(
                     value = draft.serverUrl,
                     onValueChange = { onEdit(draft.editServer(it)) },
-                    label = { Text(if (relay) "中转服务器地址 (HTTPS)" else "LND 服务器地址") },
+                    label = { Text(if (relay) "中转服务器地址" else "LND 服务器地址") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth(),

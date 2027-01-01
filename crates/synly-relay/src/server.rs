@@ -1,4 +1,4 @@
-//! 仅在回环地址监听 HTTP/1.1, 由同机 HTTPS 反向代理终止外层 TLS.
+//! 提供 HTTP/1.1 中转, 默认仅监听回环地址. 可由反向代理提供 HTTPS 入口.
 
 use crate::{MAX_HOSTS, PAIRED, PROTOCOL, RelayHost, WAIT, valid_token};
 use anyhow::{Result, ensure};
