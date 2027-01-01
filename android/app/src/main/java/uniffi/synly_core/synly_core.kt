@@ -764,7 +764,7 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_synly_core_fn_func_browse_devices(`config`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_synly_core_fn_func_browse_relay_hosts(`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_synly_core_fn_func_browse_relay_hosts(`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_synly_core_fn_func_build_version(uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2089,13 +2089,17 @@ public object FfiConverterTypeFfiRelayConfig: FfiConverterRustBuffer<FfiRelayCon
 
 data class FfiRelayHost (
     var `deviceId`: kotlin.String
-    ,
+    , 
     var `deviceName`: kotlin.String
-    ,
+    , 
     var `compatible`: kotlin.Boolean
-
+    
 ){
+    
 
+    
+
+    
     companion object
 }
 
@@ -3055,12 +3059,12 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
             return FfiConverterSequenceTypeFfiRelayHost.lift(
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_synly_core_fn_func_browse_relay_hosts(
-
+    
         FfiConverterTypeFfiRelayConfig.lower(`config`),_status)
 }
     )
     }
-
+    
 
         /**
          * 当前构建版本号. 日常为 `dev-build`, 发布构建由 `scripts/build-version.py` 或 CI 注入.
@@ -3138,4 +3142,5 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
     )
     }
     
+
 
