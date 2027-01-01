@@ -48,7 +48,7 @@ fn main() {
 }
 
 /// 把 `SYNLY_BUILD_VERSION` 注入编译产物. 未设置时为 `dev-build`, 不读取 `.git`.
-/// 发布路径由 `scripts/build-version.sh` 或 CI 计算后写入该环境变量.
+/// 发布路径由 `scripts/build-version.py` 或 CI 计算后写入该环境变量.
 fn emit_build_version() {
     println!("cargo:rerun-if-env-changed=SYNLY_BUILD_VERSION");
     let version = env::var("SYNLY_BUILD_VERSION")

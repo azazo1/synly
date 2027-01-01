@@ -167,7 +167,7 @@ $installerScript = Join-Path $PSScriptRoot "installer-windows.iss"
 $payloadDir = Join-Path $resolvedOutputDir "payload-windows-$resolvedArch$suffix"
 $noticesDir = Join-Path $payloadDir "audio-licenses"
 $baseName = "synly-$resolvedVersion-windows-$resolvedArch-setup$suffix"
-$installer = Join-Path $resolvedOutputDir "$baseName.exe"
+$installer = Join-Path $resolvedOutputDir "${baseName}.exe"
 
 try {
     Write-Step "Staging installer payload"

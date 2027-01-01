@@ -1,5 +1,5 @@
 //! 读取 `SYNLY_BUILD_VERSION` 供 Android uniffi 的 build_version 接口展示.
-//! 未设置时为 `dev-build`. 发布路径由 `scripts/build-version.sh` 或 CI 注入.
+//! 未设置时为 `dev-build`. 发布路径由 `scripts/build-version.py` 或 CI 注入.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

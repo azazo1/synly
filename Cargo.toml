@@ -1,12 +1,15 @@
 [package]
 name = "synly"
-version = "0.13.0"
+version.workspace = true
 edition = "2024"
 default-run = "synly"
 
 [workspace]
 members = ["crates/synly-core", "crates/synly-relay"]
 resolver = "3"
+
+[workspace.package]
+version = "0.13.0"
 
 [features]
 default = []

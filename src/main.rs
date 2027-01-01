@@ -30,7 +30,7 @@ use anyhow::Result;
 use clap::Parser;
 use synly::input;
 
-/// 当前构建版本. 日常开发为 `dev-build`, 发布构建由 `scripts/build-version.sh` 或 CI 注入.
+/// 当前构建版本. 日常开发为 `dev-build`, 发布构建由 `scripts/build-version.py` 或 CI 注入.
 const BUILD_VERSION: &str = env!("SYNLY_BUILD_VERSION");
 
 fn main() -> Result<()> {

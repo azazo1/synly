@@ -4,7 +4,7 @@
 
 ## 部署中转服务
 
-1. 在服务器上从仓库根目录执行 `cargo build --release -p synly-relay`. 这个目标不需要桌面 GUI, 音频或输入依赖.
+1. 从 [GitHub Releases](https://github.com/azazo1/synly/releases) 下载匹配架构的 `synly-relay-<版本>-linux-<x86_64 或 aarch64>.tar.gz`, 按 `SHA256SUMS` 校验后解压. 也可以从仓库根目录执行 `cargo build --locked --release -p synly-relay`, 产物位于 `target/release/`. 两种方式都不需要桌面 GUI, 音频或输入依赖.
 2. 在仓库外创建 `relay.toml`, 限制为运行服务的用户可读. 每个组使用一个独立的随机 Bearer Token, 可以用 `openssl rand -hex 32` 生成. 下方占位符必须替换, 不要把真实 Token 提交到仓库.
 
 ```toml
@@ -15,7 +15,7 @@ home = "<home-token>"
 office = "<office-token>"
 ```
 
-3. 启动服务, 例如 `./target/release/synly-relay --config /etc/synly/relay.toml`. 默认监听 `127.0.0.1:8787`, 只允许本机回环地址. 修改组或 Token 后重启服务.
+3. 在二进制所在目录执行 `./synly-relay --config /etc/synly/relay.toml`. 默认监听 `127.0.0.1:8787`, 只允许本机回环地址. 修改组或 Token 后重启服务.
 4. 将域名解析到服务器, 给它配置有效的 HTTPS 证书. 在同一台机器上通过反向代理提供公网入口. 例如在 nginx 的 HTTPS `server` 块中加入:
 
 ```nginx

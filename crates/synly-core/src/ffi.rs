@@ -101,7 +101,7 @@ pub fn init_tracing(listener: Box<dyn FfiLogListener>) -> Result<(), FfiError> {
         })
 }
 
-/// 当前构建版本号. 日常为 `dev-build`, 发布构建由 `scripts/build-version.sh` 或 CI 注入.
+/// 当前构建版本号. 日常为 `dev-build`, 发布构建由 `scripts/build-version.py` 或 CI 注入.
 #[uniffi::export]
 pub fn build_version() -> String {
     env!("SYNLY_BUILD_VERSION").to_string()

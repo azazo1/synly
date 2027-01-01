@@ -67,24 +67,24 @@ just debug
 just fake-dist
 ```
 
-日常 `cargo run` 显示 `dev-build`. `just dist` 通过 `scripts/build-version.sh` 计算 git 版本并注入二进制.
+日常 `cargo run` 显示 `dev-build`. 桌面安装包使用 `just dist`, 独立中转服务使用 `just dist-relay`. 两者都需要 uv, 由 `scripts/build-version.py` 计算构建版本. `just build-version` 可预览版本号.
 
 发布产物位于 `dist/`. 可用 `SYNLY_DATA_DIR` 和 `SYNLY_LOG_FILE` 覆盖数据目录与主日志路径.
 
 ### GitHub 发布
 
-发布工作流在 branch, pull request, tag 和手动触发上编译, 打包并上传 Actions artifact. 仅 tag 或手动指定已有 tag 时创建 GitHub Release. Linux 上传 x86_64 与 aarch64 的 `-setup.tar.gz` 安装包, Windows 上传 `-setup.exe` 安装器, macOS 上传 Intel 和 Apple Silicon 的 app dmg, Android 上传 arm64 APK. 非 release 产物用 `build_version` 命名.
+每轮 CI 上传 8 个 Actions artifact: Linux 双架构安装包和独立的 `synly-relay` 服务端归档, Windows x86_64 安装器, macOS Intel 和 Apple Silicon 镜像, Android arm64 APK. GitHub Release 另附 `SHA256SUMS`.
 
-创建版本时先提交 `docs/changelog/VERSION.md`, 再创建 annotated tag:
+分支 push 通过检查且提交仍是分支 HEAD 时创建滚动预发布, 全仓库保留最近两轮. PR 和手动运行时留空 `tag` 只构建, 不发布. 推送版本 tag 或手动指定已有版本 tag 时创建或更新对应 Release, 例如 `v1.2.3-rc.1` 标为版本预发布.
+
+桌面端和中转服务共用 `Cargo.toml` 中的 `workspace.package.version`. 创建版本时先提交版本号, 锁文件和 `docs/changelog/VERSION.md`, 再创建与说明逐字节一致的 annotated tag:
 
 ```shell
 git tag -a "v0.1.0" --cleanup=verbatim -F "docs/changelog/0.1.0.md"
 git push origin main --follow-tags
 ```
 
-也可以在 GitHub Actions 手动填写已有 tag. 留空时只运行构建并上传 Actions artifact, 不创建 Release.
-
-正式发布 Android 签名 APK 前, 在仓库 secrets 中设置 `SYNLY_ANDROID_KEYSTORE_BASE64`, `SYNLY_ANDROID_KEYSTORE_PASSWORD`, `SYNLY_ANDROID_KEY_ALIAS` 和 `SYNLY_ANDROID_KEY_PASSWORD`. 未设置时 tag 发布会失败, 分支/PR 和空 tag 手动触发仍构建 debug APK.
+版本发布和分支滚动预发布都需要仓库 secrets `SYNLY_ANDROID_KEYSTORE_BASE64`, `SYNLY_ANDROID_KEYSTORE_PASSWORD`, `SYNLY_ANDROID_KEY_ALIAS` 和 `SYNLY_ANDROID_KEY_PASSWORD`. PR 和空 tag 手动运行使用一次性测试证书签名, APK 不能覆盖安装正式版.
 
 ### 从便携版迁移到安装版
 

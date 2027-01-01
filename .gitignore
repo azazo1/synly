@@ -13,3 +13,5 @@ AGENTS.*.md
 local.just
 /secrets/
 .references/
+__pycache__/
+*.pyc

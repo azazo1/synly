@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""验证分发 APK 使用当前正式 keystore 的签名证书, 不输出私钥或密码."""
+"""验证 APK 使用本次构建指定的签名证书, 不输出私钥或密码."""
 import argparse
 import hashlib
 import logging
@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+
+from output_encoding import configure_output_encoding
 
 
 def required_env(name: str) -> str:
@@ -32,6 +34,7 @@ def run_tool(arguments: list[str]) -> bytes:
 
 
 def main() -> int:
+    configure_output_encoding()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
     parser.add_argument("--apksigner", required=True)
@@ -48,7 +51,7 @@ def main() -> int:
             "-storepass:env", "SYNLY_ANDROID_KEYSTORE_PASSWORD",
         ])
         if not certificate:
-            raise RuntimeError("正式签名证书为空")
+            raise RuntimeError("签名证书为空")
         expected = hashlib.sha256(certificate).hexdigest()
         verification = run_tool([args.apksigner, "verify", "--print-certs", str(args.apk)]).decode("utf-8", errors="replace")
         digests = re.findall(
@@ -56,8 +59,8 @@ def main() -> int:
             verification, re.MULTILINE,
         )
         if len(digests) != 1 or digests[0].lower() != expected:
-            raise RuntimeError("APK 签名证书与正式 keystore 不一致, 已拒绝上传")
-        logging.info("APK 正式签名证书校验通过, SHA256=%s", expected)
+            raise RuntimeError("APK 签名证书与指定 keystore 不一致, 已拒绝上传")
+        logging.info("APK 签名证书校验通过, SHA256=%s", expected)
         return 0
     except (OSError, RuntimeError, UnicodeError, subprocess.TimeoutExpired) as error:
         logging.error("APK 签名校验失败: %s", error)
@@ -65,8 +68,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8")
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     sys.exit(main())

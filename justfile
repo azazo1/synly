@@ -156,60 +156,20 @@ debug:
     exit $LASTEXITCODE
 
 # 打印当前应嵌入二进制的构建版本.
-[unix]
 build-version:
-    bash scripts/build-version.sh
+    uv run --no-project python scripts/dist.py --version-only
 
-[windows]
-build-version:
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-version.ps1
-
-# 构建当前平台的可分发 release 产物. 播放后端为 SDL2, 运行库随包复制.
-[windows]
-[script('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')]
+# 构建当前平台的桌面安装包, 随包复制 SDL2 运行库.
 dist:
-    $ErrorActionPreference = 'Stop'
-    $version = (powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-version.ps1 | Select-Object -Last 1).Trim()
-    if ([string]::IsNullOrWhiteSpace($version)) { throw 'Unable to resolve the build version' }
-    $env:SYNLY_BUILD_VERSION = $version
-    $env:SYNLY_DISTRIBUTION_FORM = 'installer'
-    cargo build --release --features sdl2-audio
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -Binary target/release/synly.exe -OutputDir dist -Version $version
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    uv run --no-project python scripts/dist.py
 
-[macos]
-dist:
-    SYNLY_BUILD_VERSION="$(bash scripts/build-version.sh)" SYNLY_DISTRIBUTION_FORM=installer cargo build --release --features sdl2-audio
-    bash scripts/package-macos.sh
-
-[linux]
-dist:
-    SYNLY_BUILD_VERSION="$(bash scripts/build-version.sh)" SYNLY_DISTRIBUTION_FORM=installer SYNLY_BUNDLE_SDL=1 cargo build --release --features sdl2-audio
-    bash scripts/package-linux.sh
+# 仅构建和打包当前平台的中转服务, 不需要桌面依赖.
+dist-relay:
+    uv run --no-project python scripts/dist.py --relay
 
 # 产出用于自动更新测试的 fake 构建, 版本固定为 v0.0.0.
-[windows]
-[script('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')]
 fake-dist:
-    $ErrorActionPreference = 'Stop'
-    $env:SYNLY_BUILD_VERSION = 'v0.0.0'
-    $env:SYNLY_FAKE_DIST = '1'
-    $env:SYNLY_DISTRIBUTION_FORM = 'installer'
-    cargo build --release --features sdl2-audio
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -Binary target/release/synly.exe -OutputDir dist -Version v0.0.0 -Fake
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-[macos]
-fake-dist:
-    SYNLY_BUILD_VERSION=v0.0.0 SYNLY_FAKE_DIST=1 SYNLY_DISTRIBUTION_FORM=installer cargo build --release --features sdl2-audio
-    SYNLY_FAKE_DIST=1 bash scripts/package-macos.sh v0.0.0 "$(rustc -vV | sed -n 's/^host: //p')" dist
-
-[linux]
-fake-dist:
-    SYNLY_BUILD_VERSION=v0.0.0 SYNLY_FAKE_DIST=1 SYNLY_DISTRIBUTION_FORM=installer SYNLY_BUNDLE_SDL=1 cargo build --release --features sdl2-audio
-    SYNLY_FAKE_DIST=1 bash scripts/package-linux.sh v0.0.0 "$(rustc -vV | sed -n 's/^host: //p')" dist
+    uv run --no-project python scripts/dist.py --fake
 
 # just gradlew testDebugUnitTest
 # 自动发现 JDK 与 Android SDK 后运行指定 Gradle 任务, 参数原样透传.

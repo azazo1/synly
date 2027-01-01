@@ -5,7 +5,7 @@ on:
     branches:
       - "**"
     tags:
-      - "v*"
+      - "v[0-9]*"
   pull_request:
   workflow_dispatch:
     inputs:
@@ -23,20 +23,16 @@ concurrency:
 
 jobs:
   version:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
     outputs:
       is_release: ${{ steps.release_context.outputs.is_release }}
       tag_name: ${{ steps.release_context.outputs.tag_name }}
       source_ref: ${{ steps.release_context.outputs.source_ref }}
-      project_version: ${{ steps.project_version.outputs.version }}
+      source_sha: ${{ steps.project_version.outputs.source_sha }}
       version: ${{ steps.release_version.outputs.version }}
       build_version: ${{ steps.build_version.outputs.build_version }}
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
       - name: Resolve release context
         id: release_context
         env:
@@ -57,7 +53,6 @@ jobs:
             tag_name="$CURRENT_REF_NAME"
             source_ref="$CURRENT_REF"
           elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$DISPATCH_TAG" ]]; then
-            git check-ref-format "refs/tags/$DISPATCH_TAG"
             is_release=true
             tag_name="$DISPATCH_TAG"
             source_ref="refs/tags/$DISPATCH_TAG"
@@ -65,28 +60,36 @@ jobs:
 
           if [[ "$is_release" == true ]]; then
             git check-ref-format "refs/tags/$tag_name"
-            git fetch --force origin "refs/tags/$tag_name:refs/tags/$tag_name"
-            git rev-parse --verify "$source_ref^{commit}" >/dev/null
+            [[ "$tag_name" == v[0-9]* ]] || { echo '只接受 v 开头的版本 tag'; exit 1; }
           fi
 
           printf 'is_release=%s\n' "$is_release" >> "$GITHUB_OUTPUT"
           printf 'tag_name=%s\n' "$tag_name" >> "$GITHUB_OUTPUT"
           printf 'source_ref=%s\n' "$source_ref" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout resolved release ref
-        if: steps.release_context.outputs.is_release == 'true'
-        env:
-          SOURCE_REF: ${{ steps.release_context.outputs.source_ref }}
-        shell: bash
-        run: git checkout --detach "$SOURCE_REF"
+      - name: 检出目标版本及完整历史
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.release_context.outputs.source_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - &setup_uv
+        name: 准备 uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
 
       - name: Read package version
         id: project_version
         shell: bash
         run: |
           set -euo pipefail
-          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "synly") | .version')"
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '
+            [.packages[] | select(.name == "synly" or .name == "synly-relay") | .version]
+            | if length == 2 and .[0] == .[1] then .[0] else error("分发包缺失或版本不一致") end')"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'source_sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Validate release version
         id: release_version
@@ -116,18 +119,20 @@ jobs:
             printf 'build_version=%s\n' "$PROJECT_VERSION" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          short="$(git rev-parse --short=7 HEAD)"
-          latest="$(git describe --tags --abbrev=0 2>/dev/null || true)"
-          if [[ -n "$latest" ]]; then
-            base="${latest#v}"
-          else
-            base="$PROJECT_VERSION"
-          fi
-          printf 'build_version=%s-%s\n' "$base" "$short" >> "$GITHUB_OUTPUT"
+          build_version="$(PROJECT_PACKAGE_VERSION="$PROJECT_VERSION" uv run --no-project python scripts/build-version.py)"
+          [[ "$build_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.+-]+)?$ ]] || exit 1
+          printf 'build_version=%s\n' "$build_version" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
     runs-on: ${{ matrix.runner }}
+    env:
+      SYNLY_BUILD_VERSION: v${{ needs.version.outputs.build_version }}
+      SYNLY_BUNDLE_SDL: ${{ matrix.platform == 'linux' && '1' || '0' }}
+      SYNLY_DISTRIBUTION_FORM: installer
+      RUST_TARGET: ${{ matrix.target }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      TARGET_PLATFORM: ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
@@ -153,10 +158,23 @@ jobs:
             target: aarch64-apple-darwin
             runner: macos-15
     steps:
-      - name: Checkout target ref
+      - &checkout_source
+        name: 检出目标提交
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.source_ref }}
+          persist-credentials: false
+
+      - &verify_source
+        name: 检查构建期间 tag 未移动
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - *setup_uv
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -190,9 +208,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: |
-            '${{ env.VCPKG_ROOT }}\installed'
-            '${{ env.VCPKG_ROOT }}\downloads'
-          key: ${{ runner.os }}-${{ matrix.arch }}-vcpkg-${{ hashFiles('.github/workflows/release.yml') }}
+            ${{ env.VCPKG_ROOT }}\installed
+            ${{ env.VCPKG_ROOT }}\downloads
+          key: ${{ runner.os }}-${{ matrix.arch }}-vcpkg-${{ hashFiles('Cargo.lock', '.github/workflows/release.yml') }}
           restore-keys: |
             ${{ runner.os }}-${{ matrix.arch }}-vcpkg-
 
@@ -209,7 +227,9 @@ jobs:
       - name: Install macOS Opus and SDL2 dependencies
         if: matrix.platform == 'macos'
         shell: bash
-        run: brew install pkg-config opus sdl2 sdl3
+        run: |
+          set -euo pipefail
+          brew install pkg-config opus sdl2 sdl3
 
       - name: Install Inno Setup
         if: matrix.platform == 'windows'
@@ -256,41 +276,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libgtk-3-dev libopus-dev libxdo-dev libsdl2-dev patchelf
 
-      - name: Build release binary
-        env:
-          SYNLY_BUILD_VERSION: v${{ needs.version.outputs.build_version }}
-          SYNLY_BUNDLE_SDL: ${{ matrix.platform == 'linux' && '1' || '0' }}
-          SYNLY_DISTRIBUTION_FORM: installer
-        shell: bash
-        run: cargo build --locked --release --target "${{ matrix.target }}" --features sdl2-audio
-
       - name: 验证局域网传输与输入心跳
         if: matrix.platform == 'linux' && matrix.arch == 'x86_64'
-        env:
-          SYNLY_BUILD_VERSION: v${{ needs.version.outputs.build_version }}
-          SYNLY_BUNDLE_SDL: '1'
-          SYNLY_DISTRIBUTION_FORM: installer
         shell: bash
         run: |
           set -euo pipefail
           cargo test --locked --release --target "${{ matrix.target }}" --features sdl2-audio --lib input::runtime::tests::sender_keeps_heartbeating
           cargo test --locked --release --target "${{ matrix.target }}" -p synly-core transport::
 
-      - name: Validate Linux binary
-        if: matrix.platform == 'linux'
+      - name: 构建桌面端, 校验架构和版本并生成安装包
         shell: bash
         run: |
           set -euo pipefail
-          binary="target/${{ matrix.target }}/release/synly"
-          test -x "$binary"
-          file "$binary" | grep -q 'ELF'
-
-      - name: Package Linux installer
-        if: matrix.platform == 'linux'
-        env:
-          PACKAGE_VERSION: ${{ needs.version.outputs.build_version }}
-        shell: bash
-        run: bash scripts/package-linux.sh "$PACKAGE_VERSION" "${{ matrix.target }}" dist
+          uv run --no-project python scripts/dist.py
 
       - name: 校验 Linux 安装包结构与静默安装
         if: matrix.platform == 'linux'
@@ -323,15 +321,6 @@ jobs:
           "$staging/install.sh" --uninstall --prefix "$prefix"
           test ! -e "$prefix/opt/synly"
           rm -rf "$staging" "$prefix"
-
-      - name: Package Windows installer
-        if: matrix.platform == 'windows'
-        env:
-          PACKAGE_VERSION: ${{ needs.version.outputs.build_version }}
-        shell: pwsh
-        run: |
-          $binary = "target/${{ matrix.target }}/release/synly.exe"
-          & "$PWD/scripts/package-windows.ps1" -Binary $binary -OutputDir dist -Version $env:PACKAGE_VERSION -Arch "${{ matrix.arch }}"
 
       - name: 校验 Windows 安装器能静默装出完整载荷
         if: matrix.platform == 'windows'
@@ -395,31 +384,25 @@ jobs:
           Wait-ForPath $uninstaller '卸载器'
           Invoke-Installer $uninstaller @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') '卸载器'
 
-      - name: Package macOS application
-        if: matrix.platform == 'macos'
-        env:
-          PACKAGE_VERSION: ${{ needs.version.outputs.build_version }}
-        shell: bash
-        run: bash scripts/package-macos.sh "$PACKAGE_VERSION" "${{ matrix.target }}" dist
-
       - name: 校验 dmg 包含 Applications 替身与应用包
         if: matrix.platform == 'macos'
         shell: bash
         run: |
           set -euo pipefail
-          dmg="$(ls dist/synly-*.dmg)"
+          dmg="dist/synly-${SYNLY_BUILD_VERSION#v}-macos-$TARGET_ARCH.dmg"
           mount_point="$(mktemp -d)"
           hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "$dmg"
           trap 'hdiutil detach "$mount_point" >/dev/null 2>&1 || true' EXIT
-          test -L "$mount_point/Applications"
-          test -d "$mount_point/Synly.app"
+          test "$(readlink "$mount_point/Applications")" = /Applications
+          test -x "$mount_point/Synly.app/Contents/MacOS/synly"
+          test -s "$mount_point/Synly.app/Contents/Resources/synly.icns"
 
       - name: Upload Linux artifact
         if: matrix.platform == 'linux'
         uses: actions/upload-artifact@v7
         with:
           name: synly-${{ needs.version.outputs.build_version }}-${{ matrix.platform }}-${{ matrix.arch }}-setup
-          path: dist/*-setup.tar.gz
+          path: dist/synly-${{ needs.version.outputs.build_version }}-linux-${{ matrix.arch }}-setup.tar.gz
           if-no-files-found: error
           retention-days: 14
 
@@ -428,7 +411,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: synly-${{ needs.version.outputs.build_version }}-${{ matrix.platform }}-${{ matrix.arch }}-setup
-          path: dist/*-setup.exe
+          path: dist/synly-${{ needs.version.outputs.build_version }}-windows-${{ matrix.arch }}-setup.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -437,23 +420,59 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: synly-${{ needs.version.outputs.build_version }}-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist/*.dmg
+          path: dist/synly-${{ needs.version.outputs.build_version }}-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+  relay:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    env:
+      SYNLY_BUILD_VERSION: v${{ needs.version.outputs.build_version }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      TARGET_PLATFORM: linux
+    steps:
+      - *checkout_source
+      - *verify_source
+      - *setup_uv
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: relay-linux-${{ matrix.arch }}
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: 测试中转服务, 验证二进制并打包
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p synly-relay
+          uv run --no-project python scripts/dist.py --relay
+          archive="dist/synly-relay-${SYNLY_BUILD_VERSION#v}-linux-$TARGET_ARCH.tar.gz"
+          test "$(tar -tzf "$archive")" = synly-relay
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/synly-relay" --version)" = "synly-relay $SYNLY_BUILD_VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: synly-relay-${{ needs.version.outputs.build_version }}-linux-${{ matrix.arch }}
+          path: dist/synly-relay-${{ needs.version.outputs.build_version }}-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           retention-days: 14
 
   android:
     needs: version
     runs-on: ubuntu-24.04
+    env:
+      SYNLY_BUILD_VERSION: v${{ needs.version.outputs.build_version }}
+      PUBLISH: ${{ needs.version.outputs.is_release == 'true' || github.event_name == 'push' }}
     steps:
-      - name: Checkout target ref
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.version.outputs.source_ref }}
-
-      - name: 准备 APK 签名校验脚本环境
-        uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: false
+      - *checkout_source
+      - *verify_source
+      - *setup_uv
 
       - name: Setup Java
         uses: actions/setup-java@v6
@@ -471,10 +490,11 @@ jobs:
 
       - name: Install Rust Android target
         run: |
+          set -euo pipefail
           rustup toolchain install stable --profile minimal
           rustup target add aarch64-linux-android
 
-      - name: 缓存 Rust 依赖、Android target 和 cargo 工具
+      - name: 缓存 Rust 依赖, Android target 和 cargo 工具
         uses: Swatinem/rust-cache@v2
         with:
           key: android-arm64
@@ -483,21 +503,24 @@ jobs:
 
       - name: Install cargo-ndk and uniffi-bindgen
         run: |
+          set -euo pipefail
           cargo install cargo-ndk --locked --version 4.1.2
           cargo install uniffi --version 0.31.2 --features cli --locked
 
       - name: Build core library
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
-          SYNLY_BUILD_VERSION: v${{ needs.version.outputs.build_version }}
         run: |
+          set -euo pipefail
           cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --locked --release --features uniffi -p synly-core
 
       - name: Generate Kotlin bindings
         run: |
+          set -euo pipefail
           uniffi-bindgen generate --library android/app/src/main/jniLibs/arm64-v8a/libsynly_core.so --language kotlin --out-dir android/app/src/main/java --no-format
 
       - name: Prepare Android signing key
+        if: env.PUBLISH == 'true'
         env:
           SYNLY_ANDROID_KEYSTORE_BASE64: ${{ secrets.SYNLY_ANDROID_KEYSTORE_BASE64 }}
           SYNLY_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.SYNLY_ANDROID_KEYSTORE_PASSWORD }}
@@ -506,25 +529,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          keystore_path="$(bash scripts/android-prepare-signing.sh dist/keystore)"
+          keystore_path="$(bash scripts/android-prepare-signing.sh "$RUNNER_TEMP/keystore")"
           printf 'SYNLY_ANDROID_KEYSTORE_FILE=%s\n' "$keystore_path" >> "$GITHUB_ENV"
 
-      - name: Build signed release APK
-        env:
-          SYNLY_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.SYNLY_ANDROID_KEYSTORE_PASSWORD }}
-          SYNLY_ANDROID_KEY_ALIAS: ${{ secrets.SYNLY_ANDROID_KEY_ALIAS }}
-          SYNLY_ANDROID_KEY_PASSWORD: ${{ secrets.SYNLY_ANDROID_KEY_PASSWORD }}
-        working-directory: android
-        run: ./gradlew assembleRelease
-
-      - name: Prepare and verify signed APK artifact
-        env:
-          PACKAGE_VERSION: ${{ needs.version.outputs.build_version }}
-          SYNLY_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.SYNLY_ANDROID_KEYSTORE_PASSWORD }}
-          SYNLY_ANDROID_KEY_ALIAS: ${{ secrets.SYNLY_ANDROID_KEY_ALIAS }}
+      - name: 为 PR 和空 tag 手动构建生成一次性测试证书
+        if: env.PUBLISH != 'true'
         shell: bash
         run: |
           set -euo pipefail
+          keystore="$RUNNER_TEMP/ci-test.p12"
+          keytool -genkeypair -keystore "$keystore" -storetype PKCS12 -storepass android \
+            -keypass android -alias ci-test -keyalg RSA -keysize 2048 -validity 30 -dname 'CN=Synly CI Test'
+          printf 'SYNLY_ANDROID_KEYSTORE_FILE=%s\n' "$keystore" >> "$GITHUB_ENV"
+
+      - name: 构建 release APK 并核对签名证书
+        env:
+          PACKAGE_VERSION: ${{ needs.version.outputs.build_version }}
+          SYNLY_ANDROID_KEYSTORE_PASSWORD: ${{ env.PUBLISH != 'true' && 'android' || secrets.SYNLY_ANDROID_KEYSTORE_PASSWORD }}
+          SYNLY_ANDROID_KEY_ALIAS: ${{ env.PUBLISH != 'true' && 'ci-test' || secrets.SYNLY_ANDROID_KEY_ALIAS }}
+          SYNLY_ANDROID_KEY_PASSWORD: ${{ env.PUBLISH != 'true' && 'android' || secrets.SYNLY_ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd android && ./gradlew assembleRelease)
           mkdir -p dist
           cp android/app/build/outputs/apk/release/app-release.apk "dist/synly-$PACKAGE_VERSION-android-arm64.apk"
           unzip -tq "dist/synly-$PACKAGE_VERSION-android-arm64.apk" >/dev/null
@@ -534,53 +561,52 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: synly-${{ needs.version.outputs.build_version }}-android-arm64
-          path: dist/synly-*.apk
+          path: dist/synly-${{ needs.version.outputs.build_version }}-android-arm64.apk
           if-no-files-found: error
           retention-days: 14
 
   release:
     if: needs.version.outputs.is_release == 'true'
-    needs:
-      - version
-      - build
-      - android
+    needs: &checks [version, build, relay, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG_NAME: ${{ needs.version.outputs.tag_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_VERSION: ${{ needs.version.outputs.build_version }}
+      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v7
         with:
+          path: source
           ref: ${{ needs.version.outputs.source_ref }}
           fetch-depth: 0
 
       - name: Refetch annotated tag object
-        env:
-          TAG_NAME: ${{ needs.version.outputs.tag_name }}
+        working-directory: source
         shell: bash
         run: |
           set -euo pipefail
           git check-ref-format "refs/tags/$TAG_NAME"
           git fetch --force origin "refs/tags/$TAG_NAME:refs/tags/$TAG_NAME"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse "refs/tags/$TAG_NAME^{commit}")" = "$SOURCE_SHA"
 
       - name: Validate release notes and tag annotation
-        env:
-          TAG_NAME: ${{ needs.version.outputs.tag_name }}
-          VERSION: ${{ needs.version.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          notes="docs/changelog/$VERSION.md"
-          if [[ ! -s "$notes" ]]; then
-            printf 'missing release notes: %s\n' "$notes" >&2
-            exit 1
-          fi
+          notes=manual-notes.md
+          git -C source show "HEAD:docs/changelog/$VERSION.md" > "$notes"
           tag_ref="refs/tags/$TAG_NAME"
-          if [[ "$(git cat-file -t "$tag_ref")" != tag ]]; then
+          if [[ "$(git -C source cat-file -t "$tag_ref")" != tag ]]; then
             printf 'release tag must be annotated: %s\n' "$TAG_NAME" >&2
             exit 1
           fi
-          git cat-file tag "$tag_ref" | sed '1,/^$/d' > tag-notes.md
+          git -C source cat-file tag "$tag_ref" | sed '1,/^$/d' > tag-notes.md
           if [[ ! -s tag-notes.md ]] || ! grep -q '[^[:space:]]' tag-notes.md; then
             printf 'release tag annotation is empty: %s\n' "$TAG_NAME" >&2
             exit 1
@@ -594,13 +620,10 @@ jobs:
       - name: Generate release notes
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.version.outputs.tag_name }}
-          VERSION: ${{ needs.version.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          notes="docs/changelog/$VERSION.md"
-          target_sha="$(git rev-parse HEAD)"
+          target_sha="$(git -C source rev-parse HEAD)"
           api_args=(
             --method POST
             "repos/$GITHUB_REPOSITORY/releases/generate-notes"
@@ -608,78 +631,141 @@ jobs:
             -f "target_commitish=$target_sha"
           )
           base_tag_file="docs/changelog/$VERSION-base.txt"
-          if [[ -s "$base_tag_file" ]]; then
-            base_tag="$(<"$base_tag_file")"
+          if git -C source cat-file -e "HEAD:$base_tag_file" 2>/dev/null; then
+            base_tag="$(git -C source show "HEAD:$base_tag_file")"
             git check-ref-format "refs/tags/$base_tag"
+            [[ "$base_tag" == v[0-9]* && "$base_tag" != "$TAG_NAME" ]]
+            git -C source rev-parse --verify "refs/tags/$base_tag^{commit}" >/dev/null
             api_args+=(-f "previous_tag_name=$base_tag")
           fi
           gh api "${api_args[@]}" --jq '.body' > generated-notes.md
-          cp "$notes" release-notes.md
+          cp manual-notes.md release-notes.md
           if [[ -s generated-notes.md ]]; then
             printf '\n---\n\n' >> release-notes.md
             cat generated-notes.md >> release-notes.md
           fi
 
-      - name: Download packaged artifacts
+      - &download_assets
+        name: 下载本次构建产物
         uses: actions/download-artifact@v8
         with:
           pattern: synly-*
           path: release-artifacts
           merge-multiple: true
 
-      - name: Generate checksums
+      - &check_assets
+        name: 核对全部平台和文件名并生成校验和
         shell: bash
+        working-directory: release-artifacts
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          cd release-artifacts
-          archives=(synly-*.exe synly-*.dmg synly-*.tar.gz)
-          apks=(synly-*.apk)
-          if (( ${#archives[@]} != 5 )); then
-            printf 'expected 5 archives, found %s\n' "${#archives[@]}" >&2
+          shopt -s nullglob dotglob
+          expected=(
+            "synly-$BUILD_VERSION-linux-"{x86_64,aarch64}-setup.tar.gz
+            "synly-$BUILD_VERSION-macos-"{x86_64,aarch64}.dmg
+            "synly-$BUILD_VERSION-windows-x86_64-setup.exe"
+            "synly-$BUILD_VERSION-android-arm64.apk"
+            "synly-relay-$BUILD_VERSION-linux-"{x86_64,aarch64}.tar.gz
+          )
+          files=(*)
+          if (( ${#files[@]} != 8 || ${#expected[@]} != 8 )); then
+            printf '预期 8 个产物, 收到 %s 个: %s\n' "${#files[@]}" "${files[*]}" >&2
             exit 1
           fi
-          if (( ${#apks[@]} != 1 )); then
-            printf 'expected 1 APK, found %s\n' "${#apks[@]}" >&2
-            exit 1
-          fi
-          sha256sum "${archives[@]}" "${apks[@]}" > SHA256SUMS
+          for file in "${expected[@]}"; do
+            [[ -f "$file" && -s "$file" && ! -L "$file" ]] || { echo "产物缺失或无效: $file"; exit 1; }
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          assets=(*)
+          (( ${#assets[@]} == 9 ))
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.version.outputs.tag_name }}
-          VERSION: ${{ needs.version.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          assets=(
-            release-artifacts/synly-*.exe
-            release-artifacts/synly-*.dmg
-            release-artifacts/synly-*.tar.gz
-            release-artifacts/synly-*.apk
-            release-artifacts/SHA256SUMS
-          )
-          if (( ${#assets[@]} != 7 )); then
-            printf 'expected 7 release assets, found %s\n' "${#assets[@]}" >&2
-            exit 1
-          fi
-          prerelease_args=()
-          if [[ "$VERSION" == *-* ]]; then
-            prerelease_args+=(--prerelease)
+          shopt -s nullglob dotglob
+          assets=(release-artifacts/*)
+          (( ${#assets[@]} == 9 ))
+          options=(--verify-tag --title "Synly v$VERSION" --notes-file release-notes.md)
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+            options+=(--prerelease --latest=false)
+          else
+            options+=(--prerelease=false)
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release edit "$TAG_NAME" \
-              --verify-tag \
-              --title "Synly v$VERSION" \
-              --notes-file release-notes.md \
-              "${prerelease_args[@]}"
+            gh release edit "$TAG_NAME" "${options[@]}"
             gh release upload "$TAG_NAME" "${assets[@]}" --clobber
           else
-            gh release create "$TAG_NAME" "${assets[@]}" \
-              --verify-tag \
-              --title "Synly v$VERSION" \
-              --notes-file release-notes.md \
-              "${prerelease_args[@]}"
+            gh release create "$TAG_NAME" "${assets[@]}" "${options[@]}"
           fi
+
+  prerelease:
+    if: github.event_name == 'push' && github.ref_type == 'branch' && !github.event.deleted
+    needs: *checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: synly-rolling-prerelease
+      cancel-in-progress: false
+    env:
+      GH_REPO: ${{ github.repository }}
+      BUILD_VERSION: ${{ needs.version.outputs.build_version }}
+      BRANCH: ${{ github.ref_name }}
+      COMMIT: ${{ needs.version.outputs.source_sha }}
+      ROLLING_TAG: dev-build-${{ github.run_id }}-${{ github.run_attempt }}
+      ROLLING_MARKER: '<!-- rolling-prerelease -->'
+    steps:
+      - *download_assets
+      - *check_assets
+      - name: 仅为仍在分支 HEAD 的提交发布
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          assets=(release-artifacts/*)
+          (( ${#assets[@]} == 9 ))
+          heads="$(gh api --paginate "repos/$GH_REPO/commits/$COMMIT/branches-where-head" --jq '.[].name')"
+          if ! grep -Fxq -- "$BRANCH" <<< "$heads"; then
+            echo '分支 HEAD 已变化, 跳过发布和清理.'
+            exit 0
+          fi
+          {
+            echo "$ROLLING_MARKER"
+            printf '分支 `%s` 的预发布构建, 全仓库保留最近两轮.\n\n' "$BRANCH"
+            printf -- '- 提交: [`%s`](%s/%s/commit/%s)\n' "${COMMIT:0:7}" "$GITHUB_SERVER_URL" "$GH_REPO" "$COMMIT"
+            printf -- '- 构建版本: `v%s`\n' "$BUILD_VERSION"
+          } > prerelease-notes.md
+          gh release create "$ROLLING_TAG" "${assets[@]}" --target "$COMMIT" \
+            --title "Synly 分支构建 v$BUILD_VERSION" --notes-file prerelease-notes.md \
+            --prerelease --latest=false
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+
+      - name: 保留本轮和上一轮滚动预发布
+        if: steps.publish.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 先读取所有分页. 本轮尚不可见时不删除任何旧构建.
+          old_tags="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -rs --arg marker "$ROLLING_MARKER" --arg current "$ROLLING_TAG" '
+              [.[][] | select(.prerelease == true and .draft == false and .published_at != null)
+                | select(.tag_name | test("^dev-build-[0-9]+-[0-9]+$"))
+                | select((.body // "") | startswith($marker))]
+              | select(any(.[]; .tag_name == $current))
+              | map(select(.tag_name != $current))
+              | sort_by(.published_at, .id) | reverse | .[1:][]
+              | select(.immutable != true) | .tag_name
+            ')"
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            gh release delete "$tag" --cleanup-tag --yes
+          done <<< "$old_tags"

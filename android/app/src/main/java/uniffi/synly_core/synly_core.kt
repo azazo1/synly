@@ -898,7 +898,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_synly_core_checksum_func_browse_devices() != 31689) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_synly_core_checksum_func_build_version() != 25840) {
+    if (lib.uniffi_synly_core_checksum_func_build_version() != 40105) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_synly_core_checksum_func_format_human_bytes() != 46935) {
@@ -2983,7 +2983,7 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
     
 
         /**
-         * 当前构建版本号. 日常为 `dev-build`, 发布构建由 `scripts/build-version.sh` 或 CI 注入.
+         * 当前构建版本号. 日常为 `dev-build`, 发布构建由 `scripts/build-version.py` 或 CI 注入.
          */ fun `buildVersion`(): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->

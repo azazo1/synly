@@ -18,7 +18,9 @@ else
     printf 'usage: %s [VERSION TARGET OUTPUT_DIR]\n' "$0" >&2
     exit 2
 fi
-if [[ -x "target/$target/release/synly" ]]; then
+if [[ -n "${SYNLY_PACKAGE_BINARY:-}" ]]; then
+    binary="$SYNLY_PACKAGE_BINARY"
+elif [[ -x "target/$target/release/synly" ]]; then
     binary="target/$target/release/synly"
 else
     binary="target/release/synly"
