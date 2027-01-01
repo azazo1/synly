@@ -12,11 +12,20 @@ if (-not $GradleTask) {
 }
 
 function Resolve-JavaHome {
-    if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+    $candidates = @(
+        $env:JAVA_HOME,
+        (Join-Path $env:LOCALAPPDATA 'Programs\Android Studio\jbr'),
+        'C:\Program Files\Android\Android Studio\jbr'
+    )
+    foreach ($candidate in $candidates) {
+        if (-not $candidate) { continue }
+        $java = Join-Path $candidate 'bin\java.exe'
+        if (-not (Test-Path -LiteralPath $java -PathType Leaf)) { continue }
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $line = "$(& (Join-Path $env:JAVA_HOME 'bin\java.exe') -version 2>&1 | Select-Object -First 1)"
+            $line = (& $java -version 2>&1) -join "`n"
+            if ($LASTEXITCODE -ne 0) { continue }
         } finally {
             $ErrorActionPreference = $previous
         }
@@ -25,16 +34,7 @@ function Resolve-JavaHome {
             $major = [int]$Matches[1]
         }
         if ($major -ge 17 -and $major -le 23) {
-            return $env:JAVA_HOME
-        }
-    }
-    $jbrs = @(
-        (Join-Path $env:LOCALAPPDATA 'Programs\Android Studio\jbr'),
-        'C:\Program Files\Android\Android Studio\jbr'
-    )
-    foreach ($jbr in $jbrs) {
-        if (Test-Path (Join-Path $jbr 'bin\java.exe')) {
-            return $jbr
+            return $candidate
         }
     }
     return $null

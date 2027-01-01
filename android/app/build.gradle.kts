@@ -30,6 +30,7 @@ val synlyVersion: String = runCatching {
 android {
     namespace = "com.azazo1.synly"
     compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.azazo1.synly"
