@@ -6,9 +6,10 @@ version = 10
 [device]
 device_name = "workstation"
 
-# 可选. 配置后 host 只接受中转连接, join 在目标填写 relay: 时使用中转.
+# 可在桌面设置中启用跨网中转. host 和 join 均使用同组中转, 关闭后恢复直连.
 # [relay]
-# server_url = "https://relay.example.org"
+# enabled = true
+# server_url = "https://example.com/path1/path2/synly"
 # group = "home"
 # bearer_token = "replace-with-a-random-token"
 

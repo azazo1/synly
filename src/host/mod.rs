@@ -127,7 +127,7 @@ pub(crate) async fn run_host_runtime(
     mut options: RuntimeOptions,
     mut commands: mpsc::UnboundedReceiver<RuntimeCommand>,
 ) -> Result<()> {
-    let relay_only = config.relay.is_some();
+    let relay_only = config.active_relay().is_some();
     let notifier = SystemNotifier::new(options.control.tuning(), options.control.input_activity());
     let shutdown = options.control.shutdown().clone();
     let mut runtime_capabilities = options.control.capabilities();

@@ -29,7 +29,7 @@ impl Listener {
         options: &RuntimeOptions,
         shutdown: CancellationToken,
     ) -> Result<(Self, JoinHandle<Result<()>>)> {
-        if let Some(relay) = &config.relay {
+        if let Some(relay) = config.active_relay() {
             let (tx, rx) = mpsc::channel(1);
             tracing::info!(group = %relay.group, "仅接受同组中转连接, 不监听局域网端口");
             let task = tokio::spawn(register(relay.clone(), tx, shutdown));

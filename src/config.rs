@@ -7,5 +7,5 @@ mod store;
 pub use schema::NotificationConfig;
 pub use schema::{
     ClipboardConfig, DeviceConfig, DiscoveryConfig, GuiState, InputConfig, LndDiscoveryConfig,
-    RuntimeConfig, SynlyConfig, TransferConfig, TrustedDeviceConfig, UiConfig, UpdateConfig,
+    RelaySettings, RuntimeConfig, SynlyConfig, TransferConfig, TrustedDeviceConfig, UiConfig, UpdateConfig,
 };

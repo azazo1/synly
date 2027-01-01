@@ -1,5 +1,5 @@
 use crate::config::{
-    ClipboardConfig, DiscoveryConfig, GuiState, LndDiscoveryConfig, RuntimeConfig, SynlyConfig,
+    ClipboardConfig, DiscoveryConfig, GuiState, LndDiscoveryConfig, RelaySettings, RuntimeConfig, SynlyConfig,
     TransferConfig, UiConfig,
 };
 use crate::core::{AppCommand, AppSettings, AppSnapshot, AppSupervisor};
@@ -13,6 +13,7 @@ use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, ModelRc, VecMode
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use synly_core::relay::RelayConfig;
 use synly_core::size::{format_human_bytes, parse_human_bytes};
 use uuid::Uuid;
 
@@ -869,12 +870,21 @@ fn apply_snapshot(
     window.set_audio_mode_index(audio_mode_index(snapshot.desired.audio_mode));
     window.set_audio_layout_index(audio_layout_index(snapshot.desired.audio_layout));
     window.set_input_mode_index(input_mode_index(snapshot.desired.input.mode));
-    window.set_desired_summary(runtime_capability_summary(&snapshot.desired).into());
+    let relay = snapshot.settings.relay.as_ref().filter(|relay| relay.enabled);
+    window.set_saved_relay_group(relay.map_or("", |relay| relay.endpoint.group.as_str()).into());
+    let summary = |runtime: &RuntimeConfig| match relay {
+        Some(relay) => {
+            let role = if runtime.connection == Some(ConnectionPreference::Join) { "加入" } else { "主机" };
+            format!("中转组 {} ({role}), 剪贴板 {}", relay.endpoint.group, runtime.clipboard_mode.label())
+        }
+        None => runtime_capability_summary(runtime),
+    };
+    window.set_desired_summary(summary(&snapshot.desired).into());
     window.set_applied_summary(
         snapshot
             .applied
             .as_ref()
-            .map(runtime_capability_summary)
+            .map(summary)
             .unwrap_or_else(|| "未建立会话".to_string())
             .into(),
     );
@@ -882,7 +892,7 @@ fn apply_snapshot(
         snapshot
             .pending
             .as_ref()
-            .map(runtime_capability_summary)
+            .map(summary)
             .unwrap_or_else(|| "无".to_string())
             .into(),
     );
@@ -1138,7 +1148,8 @@ fn apply_settings_to_window(window: &AppWindow, runtime: &RuntimeConfig, setting
         _ => 0,
     });
     window.set_instance_name(runtime.instance_name.clone().into());
-    window.set_peer_query(runtime.peer_query.clone().into());
+    let target = runtime.peer_query.trim();
+    window.set_peer_query(if target == "relay:" { "" } else { target }.into());
     window.set_port_text(
         runtime
             .port
@@ -1193,6 +1204,11 @@ fn apply_settings_to_window(window: &AppWindow, runtime: &RuntimeConfig, setting
         format_human_bytes(settings.transfer.max_clipboard_bytes).into(),
     );
     window.set_mdns_enabled(settings.discovery.mdns_enabled);
+    let relay = settings.relay.as_ref();
+    window.set_relay_enabled(relay.is_some_and(|relay| relay.enabled));
+    window.set_relay_server_url(relay.map_or("", |relay| relay.endpoint.server_url.as_str()).into());
+    window.set_relay_group(relay.map_or("", |relay| relay.endpoint.group.as_str()).into());
+    window.set_relay_bearer_token(relay.map_or("", |relay| relay.endpoint.bearer_token.as_str()).into());
     window.set_lnd_enabled(settings.discovery.lnd.is_some());
     window.set_lnd_server_url(
         settings
@@ -1300,6 +1316,20 @@ fn settings_from_window(
             "剪贴板帧限制",
         )?,
     };
+    let enabled = window.get_relay_enabled();
+    let endpoint = RelayConfig {
+        server_url: window.get_relay_server_url().trim().to_string(),
+        group: window.get_relay_group().trim().to_string(),
+        bearer_token: window.get_relay_bearer_token().trim().to_string(),
+    };
+    if enabled {
+        if endpoint.server_url.is_empty() { anyhow::bail!("请填写中转服务器地址"); }
+        if endpoint.group.is_empty() { anyhow::bail!("请填写中转组名"); }
+        if endpoint.bearer_token.is_empty() { anyhow::bail!("请填写中转组的 Bearer Token"); }
+        endpoint.validate()?;
+    }
+    let relay = (enabled || !endpoint.server_url.is_empty() || !endpoint.group.is_empty() || !endpoint.bearer_token.is_empty())
+        .then_some(RelaySettings { enabled, endpoint });
     let lnd = if window.get_lnd_enabled() {
         let server_url = window.get_lnd_server_url().trim().to_string();
         if server_url.is_empty() {
@@ -1327,6 +1357,7 @@ fn settings_from_window(
     };
     let settings = AppSettings {
         device_name,
+        relay,
         clipboard,
         transfer,
         discovery,
@@ -1579,6 +1610,46 @@ mod tests {
     };
     use crate::runtime_control::InteractionRequest;
     use uuid::Uuid;
+
+    #[test]
+    fn relay_form_preserves_direct_target_and_validates_enabled_settings() {
+        use super::*;
+        use slint::platform::{Platform, WindowAdapter, software_renderer::MinimalSoftwareWindow};
+        struct TestPlatform;
+        impl Platform for TestPlatform {
+            fn create_window_adapter(&self) -> Result<std::rc::Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(Default::default()))
+            }
+        }
+        slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+        let window = AppWindow::new().unwrap();
+        let runtime = RuntimeConfig {
+            connection: Some(ConnectionPreference::Join),
+            peer_query: "desk".into(),
+            ..Default::default()
+        };
+        let settings = AppSettings {
+            device_name: "test".into(), relay: None, clipboard: Default::default(),
+            transfer: Default::default(), discovery: Default::default(), ui: Default::default(),
+            notifications_enabled: false,
+        };
+        apply_settings_to_window(&window, &runtime, &settings);
+        window.set_relay_enabled(true);
+        window.set_relay_server_url("https://example.com/path1/path2/synly".into());
+        window.set_relay_group("home".into());
+        assert!(settings_from_window(&window, &runtime.input).is_err());
+        window.set_relay_bearer_token("test-only-bearer-token".into());
+        let (saved, settings, _) = settings_from_window(&window, &runtime.input).unwrap();
+        assert_eq!(saved.peer_query, runtime.peer_query);
+        assert!(settings.relay.as_ref().unwrap().enabled);
+        apply_settings_to_window(&window, &saved, &settings);
+        window.set_relay_enabled(false);
+        let (direct, disabled, _) = settings_from_window(&window, &saved.input).unwrap();
+        assert_eq!(direct.peer_query, runtime.peer_query);
+        let relay = disabled.relay.unwrap();
+        assert!(!relay.enabled);
+        assert_eq!(relay.endpoint, settings.relay.unwrap().endpoint);
+    }
 
     #[test]
     fn hidden_pairing_notification_does_not_expose_pin() {

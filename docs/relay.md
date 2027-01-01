@@ -37,10 +37,17 @@ location /path1/path2/synly/ {
 
 ## 设置设备
 
-关闭桌面程序, 在每台桌面设备原有的 `config.toml` 中添加相同的表, 不改原有版本号:
+桌面端可以直接在 GUI 配置, 不必修改文件:
+
+1. 打开 "设置" -> "跨网中转", 勾选 "启用中转". 每台设备填写相同的服务器地址, 组名和 Bearer Token. 修改服务器地址后需重新填写 Token.
+2. 保存设置. 在 "状态" 页将剪贴板设为 "双向", 一台电脑点击 "作为组主机", 其他电脑点击 "加入中转组". 不需要填写目标设备或监听端口.
+3. 运行中切换中转或修改连接参数会重连. 关闭中转并保存后恢复局域网发现和原有直连设置, 中转凭据仍保留在本机. 如果此前没有直连目标, 在 "设备" 页选择设备.
+
+也可以退出程序后在桌面端 `config.toml` 中配置:
 
 ```toml
 [relay]
+enabled = true
 server_url = "https://example.com/path1/path2/synly"
 group = "home"
 bearer_token = "<home-token>"
@@ -48,8 +55,8 @@ bearer_token = "<home-token>"
 
 `server_url` 可填根地址或多级子路径, 末尾的 `/` 可省略. 客户端会在此前缀后追加 `/v1/<组名>/host` 或 `/v1/<组名>/join`, 不要手动加 `/v1`. 组名区分大小写, 支持 1-64 位英文字母, 数字, `-` 和 `_`. Token 只填值, 不带 `Bearer ` 前缀. 建议使用 64 位随机十六进制值. 不要将 LND 的 Token 复用于中转.
 
-- 桌面 host: 在已有 `[runtime]` 中设 `connection = "host"` 和 `clipboard_mode = "both"`. 启动同步. 有 `[relay]` 时 host 仅接受中转连接, 不监听局域网端口, 不把同组内容广播到其他网络的直连会话. 要恢复直连 host, 删除该表并重启.
-- 桌面 join: 设置 `connection = "join"`, `peer_query = "relay:"`, `clipboard_mode = "both"`. 也可在 GUI 的目标栏填写 `relay:`. 指定普通设备名或地址时仍使用直连, 中转失败不会自动改为局域网连接.
+- 桌面 host: 在已有 `[runtime]` 中设 `connection = "host"` 和 `clipboard_mode = "both"`. 中转开启时 host 不监听局域网端口, 不把同组内容广播到直连会话.
+- 桌面 join: 设置 `connection = "join"` 和 `clipboard_mode = "both"`. 中转开启时忽略 `peer_query`, 中转失败不会自动改为局域网连接. 若 `[relay]` 表存在但没有 `enabled`, 默认启用.
 - Android: 在首页展开 "通过中转跨网连接", 填写相同的 HTTPS 地址, 组名和 Token, 点击 "连接中转组". 连接目标保存在应用私有设置中用于重连, 不随设置备份导出. 使用流量时请留意文件大小. 手动断开会清除上次连接目标.
 - 首次连接请逐台核对设备指纹和会话图, 完成 PIN 配对. 双方保存信任后可以通过长期 mTLS 重连. 无人值守模式仍需事先配对. 中转只开放剪贴板和文件, 不转发键鼠控制与 UDP 音频. 现有剪贴板方向及文件大小限制仍然生效.
 

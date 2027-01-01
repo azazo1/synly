@@ -31,11 +31,14 @@ async fn check_transfer() -> Result<()> {
     host.runtime.accept = true;
     host.runtime.trust_device = false;
     host.runtime.clipboard_mode = ClipboardMode::Both;
-    host.relay = Some(relay.clone());
+    host.relay = Some(crate::config::RelaySettings {
+        enabled: true,
+        endpoint: relay.clone(),
+    });
     let mut client = host.clone();
     client.device = synly_core::identity::generate_device_config("join".into())?;
     client.runtime.connection = Some(ConnectionPreference::Join);
-    client.runtime.peer_query = "relay:".into();
+    client.runtime.peer_query.clear();
     let pin = Some("123456".to_owned());
     let mut options = runtime_options_from_config(&host, pin.clone(), false)?;
     let caps = *options.control.capabilities().borrow();
@@ -43,6 +46,15 @@ async fn check_transfer() -> Result<()> {
     let (control, _events) = RuntimeControl::new(caps, tuning);
     options.control = control;
     let join_options = runtime_options_from_config(&client, pin, false)?;
+    let peer = choose_peer(
+        join_options.pairing.peer_query.as_deref(),
+        Duration::ZERO,
+        false,
+        &caps,
+        &join_options.discovery,
+    )
+    .await?;
+    assert_eq!(peer, PeerTarget::Relay);
     let accept = async {
         let tunnel = relay.connect(Role::Host).await?;
         let reserver = ActiveSlotReserver::new(Arc::new(std::sync::Mutex::new(
@@ -62,7 +74,7 @@ async fn check_transfer() -> Result<()> {
     };
     let join = async {
         loop {
-            match connect_to_peer(&PeerTarget::Relay, &mut client, &join_options).await {
+            match connect_to_peer(&peer, &mut client, &join_options).await {
                 Err(error) if error.downcast_ref::<PairingTerminal>().is_none() => {
                     tokio::task::yield_now().await
                 }

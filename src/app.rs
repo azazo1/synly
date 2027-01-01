@@ -666,7 +666,7 @@ async fn connect_to_peer(
             }
         }
         PeerTarget::Direct(_) | PeerTarget::Relay => {
-            let relay = config.relay.clone();
+            let relay = config.active_relay().cloned();
             let dial = || async {
                 match peer {
                     PeerTarget::Direct(address) => Ok::<_, anyhow::Error>(SessionSocket::direct(connect_tcp(*address.ip(), address.port()).await?)?),

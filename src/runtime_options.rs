@@ -46,13 +46,14 @@ pub fn runtime_options_from_config(
     pin: Option<String>,
     headless: bool,
 ) -> Result<RuntimeOptions> {
-    validate_runtime_config(&config.runtime, headless)?;
+    let relay = config.active_relay();
+    validate_runtime_config(&config.runtime, headless, relay.is_some())?;
     let runtime = &config.runtime;
     let connection = runtime.connection.context("配置中缺少连接方式")?;
-    if connection == ConnectionPreference::Join && runtime.peer_query.trim() == "relay:" {
-        config.relay.as_ref().context("请先配置中转服务 [relay]")?.validate()?;
-    } else if connection == ConnectionPreference::Host && let Some(relay) = &config.relay {
+    if let Some(relay) = relay {
         relay.validate()?;
+    } else if connection == ConnectionPreference::Join && runtime.peer_query.trim() == "relay:" {
+        bail!("请先在设置中启用跨网中转, 或选择直连目标");
     }
     let pin = pin.as_deref().map(normalize_pin).transpose()?;
     let input = InputRuntimeOptions {
@@ -74,11 +75,14 @@ pub fn runtime_options_from_config(
         max_cache_bytes: config.clipboard.max_cache_bytes,
         cache_dir: config.clipboard_cache_dir()?,
     };
-    let capabilities = RuntimeCapabilities {
+    let mut capabilities = RuntimeCapabilities {
         clipboard_mode: runtime.clipboard_mode,
         audio_mode: runtime.audio_mode,
         input_mode: runtime.input.mode,
     };
+    if relay.is_some() {
+        capabilities = crate::host::SessionCapabilityProfile::ClipboardOnly.apply(capabilities);
+    }
     let instance_name = normalize_optional_text(&runtime.instance_name);
     let tuning = RuntimeTuning {
         notifications_enabled: config.notifications.enabled,
@@ -94,9 +98,9 @@ pub fn runtime_options_from_config(
         connection,
         instance_name,
         clipboard_mode: runtime.clipboard_mode,
-        audio_mode: runtime.audio_mode,
+        audio_mode: capabilities.audio_mode,
         audio_layout: runtime.audio_layout,
-        input_mode: runtime.input.mode,
+        input_mode: capabilities.input_mode,
         input,
         notifications_enabled: config.notifications.enabled,
         discovery: config.discovery.clone(),
@@ -104,7 +108,12 @@ pub fn runtime_options_from_config(
         transfer_limits: config.transfer.to_limits()?,
         pairing: PairingRuntimeOptions {
             headless,
-            peer_query: normalize_optional_text(&runtime.peer_query),
+            // 只覆盖运行时目标, 不用中转标记覆盖用户保存的直连设备.
+            peer_query: if relay.is_some() && connection == ConnectionPreference::Join {
+                Some("relay:".into())
+            } else {
+                normalize_optional_text(&runtime.peer_query)
+            },
             port: runtime.port,
             pin,
             accept: runtime.accept,
@@ -117,7 +126,7 @@ pub fn runtime_options_from_config(
     })
 }
 
-fn validate_runtime_config(runtime: &RuntimeConfig, headless: bool) -> Result<()> {
+fn validate_runtime_config(runtime: &RuntimeConfig, headless: bool, relayed: bool) -> Result<()> {
     if runtime.connection.is_none() {
         bail!("配置中缺少连接方式")
     }
@@ -128,6 +137,7 @@ fn validate_runtime_config(runtime: &RuntimeConfig, headless: bool) -> Result<()
         bail!("headless 模式要求配置 trusted_only = true")
     }
     if headless
+        && !relayed
         && runtime.connection == Some(ConnectionPreference::Join)
         && runtime.peer_query.trim().is_empty()
     {
