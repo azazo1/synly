@@ -4,7 +4,6 @@ uniffi::setup_scaffolding!();
 #[cfg(feature = "uniffi")]
 pub mod ffi;
 
-pub mod bluetooth;
 pub mod capabilities;
 pub mod client;
 pub mod crypto;

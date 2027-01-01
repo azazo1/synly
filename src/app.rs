@@ -1,13 +1,9 @@
-use synly_core::transport::logical::{LogicalSession, SessionKeys, CandidateExporter, BoundLink};
 use synly_core::transport::routing::TransportKind;
 use synly_core::transport::frames::FrameSender;
-use synly_core::transport::clipboard_route::{ClipboardRoute, RouteContext as ClipboardRouteContext};
 
 mod audio_path;
-pub(crate) mod bluetooth;
 mod clipboard_delivery;
 mod input_route;
-pub(crate) mod lan_admission;
 
 use crate::audio::{self, AudioChannelDirection};
 use crate::clipboard::{ClipboardSync, ClipboardWatcherHandle};
@@ -81,12 +77,8 @@ pub(crate) struct AuthenticatedSession {
     pub(crate) role: SessionRole,
     // TLS 认证和 exporter 提取完成后, 会话只依赖承载字节流.
     pub(crate) stream: ByteStream,
-    pub(crate) require_existing_session: bool,
     pub(crate) trusted_reconnect: bool,
-    pub(crate) transport: TransportKind,
-    pub(crate) logical: LogicalSession,
-    pub(crate) candidate_exporter: CandidateExporter,
-    pub(crate) secondary_inbox: Option<mpsc::Receiver<BoundLink>>,
+    pub(crate) session_id: Uuid,
     pub(crate) remote: DeviceIdentity,
     pub(crate) remote_capabilities: RuntimeCapabilities,
     pub(crate) remote_socket_addr: Option<SocketAddr>,
@@ -153,7 +145,6 @@ struct PairingPeerState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PeerTarget {
     Discovered(DiscoveredPeer),
-    Bluetooth { address: String, device_id: Option<Uuid> },
     Direct(SocketAddrV4),
 }
 
@@ -162,7 +153,6 @@ impl PeerTarget {
         match self {
             Self::Discovered(peer) => preferred_peer_query(peer),
             Self::Direct(address) => address.to_string(),
-            Self::Bluetooth { address, device_id } => device_id.map_or_else(|| format!("bluetooth:{address}"), |id| format!("bluetooth:{address}/{id}")),
         }
     }
 }
@@ -340,23 +330,11 @@ async fn connect_and_run_session(
     notifier: &SystemNotifier,
     direct_target: &mut Option<PeerTarget>,
 ) -> Result<()> {
-    let mut session = connect_to_peer(peer_target, config, options).await?;
-    let _candidate_task = if options.bluetooth_enabled && session.transport == TransportKind::Lan {
-        match synly_core::bluetooth::candidate::spawn_bluetooth(bluetooth::auth_config(config, options), session.logical.clone(), None, Some(options.control.input_activity())) {
-            Ok((inbox, task)) => { session.secondary_inbox = Some(inbox); Some(task) },
-            Err(error) => { tracing::warn!(error = %error, "蓝牙副承载初始化失败, LAN 主会话继续运行"); None },
-        }
-    } else { None };
-    let _lan_candidate_task = if session.transport == TransportKind::Bluetooth {
-        match synly_core::transport::lan_candidate::spawn_lan(bluetooth::auth_config(config, options), session.logical.clone(), options.discovery.clone(), options.transfer_limits, Some(options.control.input_activity())) {
-            Ok((inbox, task)) => { session.secondary_inbox = Some(inbox); Some(task) },
-            Err(error) => { tracing::warn!(error = %error, "LAN 副承载初始化失败, 蓝牙主会话继续运行"); None },
-        }
-    } else { None };
-    *direct_target = match peer_target {
-        PeerTarget::Bluetooth { address, .. } => Some(PeerTarget::Bluetooth { address: address.clone(), device_id: Some(session.remote.device_id) }),
-        _ => session.remote_socket_addr.and_then(|address| match address { SocketAddr::V4(address) => Some(PeerTarget::Direct(address)), _ => None }),
-    };
+    let session = connect_to_peer(peer_target, config, options).await?;
+    *direct_target = session.remote_socket_addr.and_then(|socket| match socket {
+        SocketAddr::V4(address) => Some(PeerTarget::Direct(address)),
+        SocketAddr::V6(_) => None,
+    });
     let remote_label = format!(
         "{} ({})",
         identity_display_name(&session.remote),
@@ -426,7 +404,6 @@ async fn attempt_peer_connection(
     };
 
     if let Some(peer_target) = direct_target.clone() {
-        if matches!(peer_target, PeerTarget::Bluetooth { .. }) { *reconnect_query = Some(peer_target.reconnect_query()); }
         let address = peer_target.reconnect_query();
         tracing::info!(address = %address, "使用上次地址快速重连");
         options
@@ -633,7 +610,6 @@ pub(crate) async fn handle_incoming_connection(
     config: &mut SynlyConfig,
     options: &RuntimeOptions,
     reserver: &ActiveSlotReserver,
-    admission: &lan_admission::LanAdmission,
 ) -> Result<Option<(AuthenticatedSession, SlotReservation)>> {
     let mut first_byte = [0u8; 1];
     let peeked = socket.peek(&mut first_byte).await?;
@@ -642,9 +618,8 @@ pub(crate) async fn handle_incoming_connection(
     }
 
     if first_byte[0] == 0x16 {
-        handle_trusted_incoming_connection(socket, remote_addr, config, options, reserver, admission).await
+        handle_trusted_incoming_connection(socket, remote_addr, config, options, reserver).await
     } else {
-        if admission.full { bail!("host 会话已满, 不能启动新的 PIN 配对"); }
         handle_bootstrap_incoming_connection(
             socket,
             remote_addr,
@@ -664,7 +639,6 @@ async fn connect_to_peer(
 ) -> Result<AuthenticatedSession> {
     let device = config.device.clone();
     match peer {
-        PeerTarget::Bluetooth { address, device_id } => bluetooth::connect(address, *device_id, config, options).await,
         PeerTarget::Discovered(peer) => {
             let trusted_transport = trusted_transport_for_peer(config, peer)?;
             if options.pairing.trusted_only && trusted_transport.is_none() {
@@ -777,6 +751,7 @@ async fn connect_tcp(address: Ipv4Addr, port: u16) -> Result<TcpStream> {
 }
 
 pub(crate) fn configure_session_socket(socket: &TcpStream) -> Result<()> {
+    socket.set_nodelay(true)?;
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(3))
         .with_interval(Duration::from_secs(1))
@@ -792,14 +767,15 @@ async fn handle_trusted_incoming_connection(
     config: &mut SynlyConfig,
     options: &RuntimeOptions,
     reserver: &ActiveSlotReserver,
-    admission: &lan_admission::LanAdmission,
 ) -> Result<Option<(AuthenticatedSession, SlotReservation)>> {
     let transfer_limits = TransferLimits { max_meta_len: options.transfer_limits.max_meta_len.min(16 * 1024), max_frame_data_len: 0, ..options.transfer_limits };
     let device = config.device.clone();
     let remote_label = remote_addr.to_string();
-    let trusted = admission.trust_devices(&config.trusted_devices);
-    if trusted.is_empty() { bail!("LAN TLS 连接没有持久信任或在线主会话授权"); }
-    let acceptor = crypto::build_server_acceptor(&device, &trusted)?;
+    if !has_trusted_transport(config) {
+        bail!("本机没有可信设备根证书, 请先通过 PIN 配对");
+    }
+
+    let acceptor = crypto::build_server_acceptor(&device, &config.trusted_devices)?;
     let mut server_stream = acceptor.accept(socket).await?;
     let frame = read_frame(&mut server_stream, transfer_limits).await?;
     let (request_id, payload, trusted_proof) = match frame {
@@ -845,10 +821,17 @@ async fn handle_trusted_incoming_connection(
         return Ok(None);
     }
 
-    let (trusted_device, require_existing_session) = match admission.resolve(&payload.client, &config.trusted_devices) {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            write_frame(&mut server_stream, transfer_limits, Frame::Control(ControlMessage::Error { message: format!("LAN 可信身份准入失败: {error:#}") })).await?;
+    let trusted_device = match config.trusted_device(&payload.client.device_id).cloned() {
+        Some(trusted_device) => trusted_device,
+        None => {
+            write_frame(
+                &mut server_stream,
+                transfer_limits,
+                Frame::Control(ControlMessage::Error {
+                    message: "该设备未受信任, 不能免 PIN 直连".to_string(),
+                }),
+            )
+            .await?;
             return Ok(None);
         }
     };
@@ -902,7 +885,7 @@ async fn handle_trusted_incoming_connection(
     let input_compatible =
         negotiate_input(session_options.input_mode, payload.capabilities.input_mode).is_some();
     print_pair_request_overview(&payload, &session_options, &remote_label)?;
-    if !require_existing_session && !clipboard_agreement.any_direction()
+    if !clipboard_agreement.any_direction()
         && !audio_compatible
         && !input_compatible
     {
@@ -946,25 +929,16 @@ async fn handle_trusted_incoming_connection(
         return Ok(None);
     }
 
-    if !require_existing_session {
-        config.note_trusted_device_session(payload.client.device_id, &payload.client.device_name);
-        config.save_trusted_devices()?;
-    }
+    config.note_trusted_device_session(payload.client.device_id, &payload.client.device_name);
+    config.save_trusted_devices()?;
 
-    let keys = SessionKeys::server(&server_stream, &request_id)?;
-    let logical = keys.logical(device_identity(&config.device, options.instance_name.as_deref()), payload.client.clone(), TransportKind::Lan)?;
-    let candidate_exporter = keys.candidate_exporter();
     let tls_stream: TlsStream<TcpStream> = server_stream.into();
     Ok(Some((
         AuthenticatedSession {
             role: SessionRole::Host,
             stream: ByteStream::new(tls_stream),
-            require_existing_session,
             trusted_reconnect: true,
-            transport: TransportKind::Lan,
-            logical,
-            candidate_exporter,
-            secondary_inbox: None,
+            session_id: Uuid::parse_str(&request_id)?,
             remote: payload.client,
             remote_capabilities: payload.capabilities,
             remote_socket_addr: Some(remote_addr),
@@ -1408,20 +1382,13 @@ async fn handle_bootstrap_incoming_connection(
         return Ok(None);
     }
 
-    let keys = SessionKeys::server(&server_stream, &request_id)?;
-    let logical = keys.logical(device_identity(&config.device, options.instance_name.as_deref()), payload.client.clone(), TransportKind::Lan)?;
-    let candidate_exporter = keys.candidate_exporter();
     let tls_stream: TlsStream<TcpStream> = server_stream.into();
     Ok(Some((
         AuthenticatedSession {
             role: SessionRole::Host,
             stream: ByteStream::new(tls_stream),
-            require_existing_session: false,
             trusted_reconnect: false,
-            transport: TransportKind::Lan,
-            logical,
-            candidate_exporter,
-            secondary_inbox: None,
+            session_id: Uuid::parse_str(&request_id)?,
             remote: payload.client,
             remote_capabilities: payload.capabilities,
             remote_socket_addr: Some(remote_addr),
@@ -1586,20 +1553,13 @@ where
     config.note_trusted_device_session(remote.device_id, &remote.device_name);
     config.save_trusted_devices()?;
 
-    let keys = SessionKeys::client(&client_stream, &request_id)?;
-    let logical = keys.logical(device_identity(device, options.instance_name.as_deref()), remote.clone(), TransportKind::Lan)?;
-    let candidate_exporter = keys.candidate_exporter();
     let tls_stream: TlsStream<TcpStream> = client_stream.into();
     print_connected_peer(&remote, &remote_capabilities, options.input_mode)?;
     Ok(AuthenticatedSession {
         role: SessionRole::Client,
         stream: ByteStream::new(tls_stream),
-        require_existing_session: false,
         trusted_reconnect: true,
-        transport: TransportKind::Lan,
-        logical,
-        candidate_exporter,
-        secondary_inbox: None,
+        session_id: Uuid::parse_str(&request_id)?,
         remote,
         remote_capabilities,
         remote_socket_addr: Some(remote_socket_addr),
@@ -1837,20 +1797,13 @@ async fn connect_to_untrusted_peer(
         }
     }
 
-    let keys = SessionKeys::client(&client_stream, &request_id)?;
-    let logical = keys.logical(device_identity(device, options.instance_name.as_deref()), remote.clone(), TransportKind::Lan)?;
-    let candidate_exporter = keys.candidate_exporter();
     let tls_stream: TlsStream<TcpStream> = client_stream.into();
     print_connected_peer(&remote, &remote_capabilities, options.input_mode)?;
     Ok(AuthenticatedSession {
         role: SessionRole::Client,
         stream: ByteStream::new(tls_stream),
-        require_existing_session: false,
         trusted_reconnect: false,
-        transport: TransportKind::Lan,
-        logical,
-        candidate_exporter,
-        secondary_inbox: None,
+        session_id: Uuid::parse_str(&request_id)?,
         remote,
         remote_capabilities,
         remote_socket_addr: Some(remote_socket_addr),
@@ -1960,7 +1913,7 @@ impl CapabilityTaskRuntime {
             input_generation: None,
             input_reset: None,
             input_role: None,
-            input_route: synly_core::transport::routing::ChannelRoute::new(synly_core::transport::routing::FunctionalChannel::Input, matches!(role, SessionRole::Host), synly_core::transport::routing::PathPolicy::PreferBluetooth),
+            input_route: synly_core::transport::routing::ChannelRoute::new(synly_core::transport::routing::FunctionalChannel::Input, matches!(role, SessionRole::Host)),
             input_uses_mux: false, input_transport: None, input_requires_manual: false, input_blocked: None,
         }
     }
@@ -2053,7 +2006,10 @@ async fn refresh_capability_tasks(
     if let Some(hub) = context.clipboard_hub {
         // receive_enabled 决定中枢是否把广播发往这个会话, 对应 host -> client 方向,
         // 因此这里要用本机的发送能力, 而不是本机的接收能力.
-        hub.set_receive_enabled(context.peer_device_id, clipboard_can_send);
+        if runtime.clipboard.can_send != clipboard_can_send {
+            hub.set_receive_enabled(context.peer_device_id, clipboard_can_send);
+            runtime.clipboard.can_send = clipboard_can_send;
+        }
     } else {
         if runtime.clipboard.can_send && !clipboard_can_send {
             runtime.clipboard.stop_sender();
@@ -2081,7 +2037,7 @@ async fn refresh_capability_tasks(
                 tracing::warn!(error = %err, "无法读取当前剪贴板内容, 已跳过初始同步");
             }
             if watcher.is_some() {
-                let task = tokio::spawn(clipboard_sender_loop(clipboard_rx, context.tx.clone()));
+                let task = tokio::spawn(clipboard_sender_loop(clipboard_rx, context.tx.clone(), runtime.clipboard.sync.clone()));
                 tasks.track(&task);
                 runtime.clipboard.sender_task = Some(task);
                 runtime.clipboard.watcher = watcher;
@@ -2211,8 +2167,7 @@ fn input_task_restart_required(
     previous_backend_generation: u64,
     next_backend_generation: u64,
 ) -> bool {
-    previous.path != next.path
-        || previous.edge != next.edge
+    previous.edge != next.edge
         || previous.hotkey != next.hotkey
         || previous.reverse_mouse_wheel != next.reverse_mouse_wheel
         || previous.reverse_trackpad != next.reverse_trackpad
@@ -2237,26 +2192,12 @@ pub(crate) async fn run_sync_session(
         "同步会话已开始"
     );
 
-    let _logical_owner = session.logical.owner()?;
-    let logical = session.logical.clone();
-    let mut secondary_inbox = session.secondary_inbox;
-    let mut secondary = None;
-    let (stream, channels) = synly_core::transport::bluetooth::open(session.stream);
-    let mut bluetooth_channels = Some(channels);
-    let primary_input_mux = bluetooth_channels.as_ref().map(|channels| channels.input.clone());
-    let mut input_mux = primary_input_mux.clone();
-    let mut input_transport = None;
-    let mut remote_input_policy = synly_core::transport::routing::PathPolicy::PreferBluetooth;
-    let mut remote_transport_state = input_route::available(session.transport, None);
-    let mut remote_transport_generation = 0;
-    let mut advertised_transport_state = None;
+    let (channels, _mux) = synly_core::transport::mux::open(session.stream);
+    let (input, _input_guard) = synly_core::transport::generation::open(channels.input);
+    let input_mux = Some(input);
+    let input_transport = Some(TransportKind::Lan);
     let mut reported_transport_status = None;
-    // 输入重建后"需按热键确认"的上一轮状态, 用于只在门槛上升沿提醒一次, 而不是每轮重复提醒.
     let mut input_reconfirm_announced = false;
-    let mut transport_generation = 0u64;
-    let primary_clipboard_lane = bluetooth_channels.as_mut().expect("已创建主承载").enable_clipboard_routes()?;
-    let mut clipboard_route = ClipboardRoute::new(matches!(session.role, SessionRole::Host), options.transfer_limits);
-    let mut remote_clipboard_policy = synly_core::transport::routing::PathPolicy::Auto;
     let capability_profile = options.capability_profile;
     let has_lan = session.remote_socket_addr.is_some();
     let has_mux_input = input_mux.is_some();
@@ -2290,7 +2231,6 @@ pub(crate) async fn run_sync_session(
         current_tuning.input_backend_generation,
         current_tuning.input_backend_generation,
     );
-    let mut clipboard_policy = current_tuning.clipboard.path;
     let mut input_options = current_tuning.input;
     let mut input_backend_generation = current_tuning.input_backend_generation;
     let shutdown = options.control.shutdown().clone();
@@ -2319,16 +2259,17 @@ pub(crate) async fn run_sync_session(
         "运行时能力协商完成"
     );
 
-    let (tx, mut incoming_frames, frame_io) = synly_core::transport::frames::open_control(stream, options.transfer_limits);
-    let (tx, clipboard_sender_guard) = tx.routed_clipboard();
+    let (tx, mut incoming_frames, frame_io) = synly_core::transport::frames::open(channels.control, Some(channels.clipboard), options.transfer_limits);
+    let (tx, clipboard_sender_guard) = tx.reliable_clipboard();
     let mut session_tasks = SessionTaskAbortGuard::default();
     if let Some(hub) = options.clipboard_hub.clone() {
         let rx = hub.subscribe(session.remote.device_id);
         let forward_tx = tx.clone();
         let task = tokio::spawn(async move {
             let mut rx = rx;
-            while let Some(payload) = rx.recv().await {
-                if forward_tx.send(Frame::Clipboard(payload)).await.is_err() {
+            while let Some(mut payload) = rx.recv().await {
+                while let Ok(newer) = rx.try_recv() { payload = newer; }
+                if forward_tx.publish_shared(payload).is_err() {
                     break;
                 }
             }
@@ -2336,7 +2277,7 @@ pub(crate) async fn run_sync_session(
         session_tasks.track(&task);
     }
 
-    let mut audio_lan = None;
+    let audio_lan = audio_path::select(remote_socket_addr, session.session_id);
     let mut capability_runtime = CapabilityTaskRuntime::new(options.clipboard_options, session.role);
     refresh_capability_tasks(
         &capability_state,
@@ -2413,20 +2354,6 @@ pub(crate) async fn run_sync_session(
 
     let mut clipboard_delivery = clipboard_delivery::Delivery::default();
     let disconnected = loop {
-        let available = input_route::available(session.transport, secondary.as_ref());
-        if advertised_transport_state != Some((available, input_options.path, clipboard_policy)) {
-            transport_generation = transport_generation.checked_add(1).context("传输状态代次已耗尽")?;
-            tx.send(Frame::Control(ControlMessage::TransportState { generation: transport_generation, available, input_policy: input_options.path, clipboard_policy })).await?;
-            advertised_transport_state = Some((available, input_options.path, clipboard_policy));
-        }
-        capability_runtime.input_route.update_policy(input_options.path);
-        let current = capability_runtime.input_role.and(capability_runtime.input_transport);
-        // 正在控制对端时不因偏好变化切换承载: 切换会拆掉输入子流并强制重新热键确认.
-        let switch_allowed = !input_activity.load(Ordering::Acquire);
-        let (choice, lane) = input_route::select(session.transport, primary_input_mux.as_ref(), secondary.as_ref(), remote_transport_state, input_options.path, remote_input_policy, current, switch_allowed);
-        input_transport = (remote_transport_generation > 0).then(|| choice.transport()).flatten();
-        input_mux = if input_transport.is_some() { lane } else { None };
-        audio_lan = audio_path::select(session.transport, remote_socket_addr, session.logical.id(), secondary.as_ref(), if remote_transport_generation > 0 { remote_transport_state } else { Default::default() });
         refresh_capability_tasks(&capability_state, &mut capability_runtime, &mut session_tasks, CapabilityRefreshContext {
             session_role: session.role, peer_device_id: session.remote.device_id, input_mux: input_mux.as_ref(), input_transport, remote_socket_addr,
             audio_master_secret, audio_lan, audio_layout: options.audio_layout, input_master_secret, input_options: &input_options,
@@ -2434,21 +2361,14 @@ pub(crate) async fn run_sync_session(
             input_socket_tx: options.input_socket_tx.as_ref(), input_routes: options.input_routes.as_ref(),
             input_activity: &input_activity, clipboard_hub: options.clipboard_hub.as_ref(), tx: &tx,
         }).await?;
-        if remote_transport_generation > 0 {
-            clipboard_route.reconcile(ClipboardRouteContext { capabilities: &capability_state, primary: session.transport, primary_lane: &primary_clipboard_lane, secondary: secondary.as_ref().and_then(ClipboardRouteContext::secondary), remote_links: remote_transport_state, policy: clipboard_policy, remote_policy: remote_clipboard_policy, tx: &tx }).await?;
-        }
-        let clipboard_deadline = clipboard_route.deadline();
         let audio_deadline = capability_runtime.audio_deadline;
         // 手动激活门槛只约束正在遥控对端的那台机器: 被控端从不读取这个门槛, 也没有热键要求,
         // 因此被控端既不提醒, 也不在状态栏显示确认提示, 避免给出无法照做的指引.
         let input_reconfirm_required = matches!(capability_runtime.input_role, Some(LocalInputRole::Send)) && capability_runtime.input_requires_manual;
         let status = crate::runtime_control::TransportStatus {
-            primary: session.transport, available, input: choice,
             input_running: capability_runtime.input_task.is_some(),
-            clipboard: clipboard_route.transport(),
-            clipboard_choice: clipboard_route.choice(ClipboardRouteContext { capabilities: &capability_state, primary: session.transport, primary_lane: &primary_clipboard_lane, secondary: secondary.as_ref().and_then(ClipboardRouteContext::secondary), remote_links: remote_transport_state, policy: clipboard_policy, remote_policy: remote_clipboard_policy, tx: &tx }),
-            clipboard_switching: clipboard_route.switching(), clipboard_failed: clipboard_route.failed(),
-            audio: capability_runtime.audio_task.as_ref().map(|_| TransportKind::Lan), audio_waiting: capability_runtime.audio_deadline.is_some(),
+            clipboard_enabled: capability_runtime.clipboard.can_receive || capability_runtime.clipboard.can_send,
+            audio_running: capability_runtime.audio_task.is_some(), audio_waiting: capability_runtime.audio_deadline.is_some(),
             audio_failed: capability_runtime.audio_blocked == Some((capability_state.epoch(), audio_lan)),
             audio_unavailable: audio_lan.is_none() && resolve_audio_plan(session.role, capability_state.effective_local().audio_mode, capability_state.effective_remote().audio_mode).is_some(),
             switching: capability_runtime.pending_mux_input.is_some(),
@@ -2472,6 +2392,7 @@ pub(crate) async fn run_sync_session(
             options.control.report(RuntimeEvent::Transport { peer: peer_summary.clone(), status: status.clone() });
             reported_transport_status = Some(status);
         }
+        let clipboard_ready = clipboard_delivery.ready();
         let frame = tokio::select! {
             biased;
             result = audio_path::finish(&mut capability_runtime.audio_task) => {
@@ -2482,19 +2403,6 @@ pub(crate) async fn run_sync_session(
                 if let Some(message) = audio_path::fail(&mut capability_runtime).await { tx.send(Frame::Control(message)).await?; } continue;
             }
             receipt = clipboard_delivery.receipt() => { tx.send(Frame::Control(receipt)).await?; continue; }
-            payload = clipboard_route.incoming() => {
-                match payload {
-                    Ok(transfer) => { if let Some(receipt) = clipboard_delivery.begin(transfer, capability_runtime.clipboard.can_receive, &capability_runtime.clipboard.sync, options.clipboard_hub.as_ref(), session.remote.device_id)? { tx.send(Frame::Control(receipt)).await?; } }
-                    Err(error) => {
-                        tracing::warn!(error = %error, "剪贴板子流失败");
-                        clipboard_route.fail(ClipboardRouteContext { capabilities: &capability_state, primary: session.transport, primary_lane: &primary_clipboard_lane, secondary: secondary.as_ref().and_then(ClipboardRouteContext::secondary), remote_links: remote_transport_state, policy: clipboard_policy, remote_policy: remote_clipboard_policy, tx: &tx }, true).await?;
-                    }
-                }
-                continue;
-            }
-            _ = async { match clipboard_deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
-                clipboard_route.fail(ClipboardRouteContext { capabilities: &capability_state, primary: session.transport, primary_lane: &primary_clipboard_lane, secondary: secondary.as_ref().and_then(ClipboardRouteContext::secondary), remote_links: remote_transport_state, policy: clipboard_policy, remote_policy: remote_clipboard_policy, tx: &tx }, true).await?; continue;
-            }
             _ = shutdown.cancelled() => {
                 capability_runtime
                     .stop_all(
@@ -2581,7 +2489,6 @@ pub(crate) async fn run_sync_session(
                     input_backend_generation,
                     next.input_backend_generation,
                 );
-                clipboard_policy = next.clipboard.path;
                 if let Some(hub) = &options.clipboard_hub {
                     hub.update_options(next.clipboard.clone());
                 } else {
@@ -2660,29 +2567,7 @@ pub(crate) async fn run_sync_session(
                 }
                 continue;
             }
-            candidate = synly_core::transport::logical::receive_secondary(&mut secondary_inbox) => {
-                match candidate {
-                    Some(candidate) => {
-                        let transport = candidate.guard.transport();
-                        if !logical.has(transport) || transport == logical.primary() || secondary.is_some() { bail!("候选链路未绑定或已存在副承载"); }
-                        let mut tunnel = candidate.multiplex(); tunnel.channels.enable_clipboard_routes()?;
-                        secondary = Some(tunnel);
-                        tracing::info!(?transport, session = %logical.id(), "副承载已加入当前逻辑会话, 控制路径保持不变");
-                    }
-                    None => secondary_inbox = None,
-                }
-                continue;
-            }
-            error = synly_core::transport::logical::secondary_failure(&mut secondary) => {
-                let transport = secondary.as_ref().map(|secondary| secondary.transport());
-                secondary.take();
-                tracing::warn!(?transport, %error, "副承载已经移除, 主会话继续运行");
-                continue;
-            }
-            error = synly_core::transport::bluetooth::wait_failure(&mut bluetooth_channels) => {
-                bail!("主承载复用失败: {error}");
-            }
-            incoming = incoming_frames.recv() => {
+            incoming = incoming_frames.recv_ready(clipboard_ready) => {
                 match incoming {
                     Some(Ok(frame)) => frame,
                     Some(Err(err)) if is_connection_shutdown_error(&err) => break true,
@@ -2760,14 +2645,6 @@ pub(crate) async fn run_sync_session(
                     report_capability_state(&options.control, &peer_summary, &capability_state);
                 }
             }
-            Frame::Control(ControlMessage::TransportState { generation, available, input_policy, clipboard_policy }) => {
-                if generation == 0 || !available.contains(session.transport) { bail!("对端传输状态代次或主承载无效"); }
-                if generation == remote_transport_generation && (available != remote_transport_state || input_policy != remote_input_policy || clipboard_policy != remote_clipboard_policy) { bail!("同一传输代次收到冲突状态"); }
-                if generation > remote_transport_generation {
-                    if available != remote_transport_state || input_policy != remote_input_policy { capability_runtime.input_blocked = None; }
-                    remote_transport_generation = generation; remote_transport_state = available; remote_input_policy = input_policy; remote_clipboard_policy = clipboard_policy;
-                }
-            }
             Frame::Control(ControlMessage::InputPath { epoch, generation, message }) => {
                 input_route::receive(epoch, generation, message, &capability_state, &mut capability_runtime, &mut session_tasks, CapabilityRefreshContext {
                     session_role: session.role, peer_device_id: session.remote.device_id, input_mux: input_mux.as_ref(), input_transport, remote_socket_addr,
@@ -2811,7 +2688,7 @@ pub(crate) async fn run_sync_session(
                     bail!("host 输入会话收到对侧辅助通道 offer");
                 }
                 let Some(input_address) = remote_socket_addr else {
-                    tracing::warn!("蓝牙会话拒绝 TCP 输入辅助通道 offer");
+                    tracing::warn!("缺少对端地址, 拒绝 TCP 输入辅助通道 offer");
                     continue;
                 };
                 let local = capability_state.effective_local();
@@ -2873,30 +2750,14 @@ pub(crate) async fn run_sync_session(
             | Frame::Control(ControlMessage::PairDecision { .. }) => {
                 bail!("received an unexpected pairing message after session start")
             }
-            Frame::Control(ControlMessage::ClipboardPath { epoch, generation, message }) => {
-                clipboard_route.receive(epoch, generation, message, ClipboardRouteContext { capabilities: &capability_state, primary: session.transport, primary_lane: &primary_clipboard_lane, secondary: secondary.as_ref().and_then(ClipboardRouteContext::secondary), remote_links: remote_transport_state, policy: clipboard_policy, remote_policy: remote_clipboard_policy, tx: &tx }).await?;
-            }
-            Frame::Control(ControlMessage::ClipboardPathFailed { epoch, generation }) => {
-                clipboard_route.remote_failed(epoch, generation, ClipboardRouteContext { capabilities: &capability_state, primary: session.transport, primary_lane: &primary_clipboard_lane, secondary: secondary.as_ref().and_then(ClipboardRouteContext::secondary), remote_links: remote_transport_state, policy: clipboard_policy, remote_policy: remote_clipboard_policy, tx: &tx }).await?;
-            }
             Frame::Control(ControlMessage::ClipboardApplied { stamp }) => tx.clipboard_receipt(stamp, true),
             Frame::Control(ControlMessage::ClipboardRejected { stamp }) => tx.clipboard_receipt(stamp, false),
-            Frame::ClipboardTransfer(_) => bail!("剪贴板载荷不能通过主控制子流发送"),
-            Frame::Clipboard(payload) => {
-                if !capability_runtime.clipboard.can_receive {
-                    continue;
-                }
-                if let Some(hub) = &options.clipboard_hub {
-                    hub.ingest(session.remote.device_id, payload);
-                } else if let Err(err) = capability_runtime
-                    .clipboard
-                    .sync
-                    .apply_remote_payload(payload)
-                    .await
-                {
-                    tracing::warn!(error = %err, "无法应用远端剪贴板内容");
+            Frame::ClipboardTransfer(transfer) => {
+                if let Some(receipt) = clipboard_delivery.begin(transfer, capability_runtime.clipboard.can_receive, &capability_runtime.clipboard.sync, options.clipboard_hub.as_ref(), session.remote.device_id)? {
+                    tx.send(Frame::Control(receipt)).await?;
                 }
             }
+            Frame::Clipboard(_) => bail!("收到缺少交付身份的剪贴板帧"),
         }
     };
 
@@ -2923,9 +2784,14 @@ pub(crate) async fn run_sync_session(
 async fn clipboard_sender_loop(
     mut rx: mpsc::UnboundedReceiver<ClipboardPayload>,
     tx: FrameSender,
+    sync: ClipboardSync,
 ) -> Result<()> {
-    while let Some(payload) = rx.recv().await {
-        tx.send(Frame::Clipboard(payload)).await?;
+    while let Some(mut payload) = rx.recv().await {
+        while let Ok(newer) = rx.try_recv() { payload = newer; }
+        // 客户端没有 host 中枢, 初始快照和 watcher 事件都在这里统一抑制回音.
+        if sync.note_local_payload(&payload)? {
+            tx.send(Frame::Clipboard(payload)).await?;
+        }
     }
     Ok(())
 }
@@ -2938,9 +2804,6 @@ async fn choose_peer(
     discovery_config: &crate::config::DiscoveryConfig,
 ) -> Result<PeerTarget> {
     let query = require_peer_query(peer_query)?;
-    if let Some((address, device_id)) = bluetooth::parse_target(query)? {
-        return Ok(PeerTarget::Bluetooth { address, device_id });
-    }
     if let Some(address) = parse_direct_peer_addr(query) {
         return Ok(PeerTarget::Direct(address));
     }
@@ -3634,61 +3497,10 @@ mod tests {
     use std::time::Duration;
     use uuid::Uuid;
 
-    #[tokio::test]
-    async fn lan_candidate_authenticates_at_capacity_without_saving_trust_or_enabling_new_capabilities() {
-        use super::{device_identity, handle_trusted_incoming_connection};
-        use std::sync::Arc;
-        use crate::protocol::{Frame, ControlMessage};
-        use crate::host::{ActiveSlot, ActiveSlotReserver};
-        use synly_core::transport::{logical::{LogicalSession, SessionKeys}, routing::TransportKind, stream::ByteStream};
-        let client = synly_core::identity::generate_device_config("client".to_owned()).unwrap();
-        let mut config = sample_config_with_trusted_devices(Vec::new());
-        config.device = synly_core::identity::generate_device_config("host".to_owned()).unwrap();
-        config.runtime.connection = Some(crate::settings::ConnectionPreference::Host);
-        let options = crate::runtime_options::runtime_options_from_config(&config, None, false).unwrap();
-        let host_peer = device_identity(&config.device, None); let client_peer = device_identity(&client, None);
-        let id = Uuid::new_v4();
-        let host_logical = LogicalSession::new(id, host_peer.clone(), client_peer.clone(), TransportKind::Bluetooth, [9; 32]).unwrap();
-        let client_logical = LogicalSession::new(id, client_peer.clone(), host_peer.clone(), TransportKind::Bluetooth, [9; 32]).unwrap();
-        let _host_owner = host_logical.owner().unwrap(); let _client_owner = client_logical.owner().unwrap();
-        let admission = super::lan_admission::LanAdmission { active: vec![host_logical.clone()], full: true };
-        let slot = Arc::new(Mutex::new(ActiveSlot::with_preferred(None))); let reserver = ActiveSlotReserver::new(slot.clone());
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let host = async {
-            let (socket, address) = listener.accept().await.unwrap();
-            let (session, reservation) = handle_trusted_incoming_connection(socket, address, &mut config, &options, &reserver, &admission).await.unwrap().unwrap();
-            assert!(session.require_existing_session && session.trusted_reconnect);
-            assert!(config.trusted_devices.is_empty());
-            let bound = host_logical.accept(session.stream, &session.remote, TransportKind::Lan, session.candidate_exporter.value()).await.unwrap();
-            drop(reservation); bound
-        };
-        let candidate = async {
-            let socket = tokio::net::TcpStream::connect(address).await.unwrap();
-            let connector = crate::crypto::build_client_connector(&client, &host_peer.tls_root_certificate).unwrap();
-            let mut stream = connector.connect(crate::crypto::server_name().unwrap(), socket).await.unwrap();
-            let request_id = Uuid::new_v4().to_string();
-            let exporter = crate::crypto::export_keying_material_from_client(&stream, &request_id).unwrap();
-            let payload = crate::protocol::PairRequestPayload { protocol_version: crate::protocol::PROTOCOL_VERSION, client: client_peer.clone(), capabilities: crate::protocol::RuntimeCapabilities { clipboard_mode: ClipboardMode::Off, audio_mode: AudioMode::Off, input_mode: InputMode::Off }, request_trust: false };
-            let proof = crate::crypto::sign_trusted_pair_auth(&exporter, client.identity_private_key().unwrap(), &request_id, &payload).unwrap();
-            crate::protocol::FrameWriter::new(&mut stream).write_frame(Frame::Control(ControlMessage::PairRequest { request_id: request_id.clone(), payload, trusted_proof: Some(proof) })).await.unwrap();
-            let Frame::Control(decision) = crate::protocol::FrameReader::new(&mut stream).read_frame().await.unwrap() else { panic!("候选应收到可信决定") };
-            assert!(matches!(decision, ControlMessage::PairDecision { accepted: true, trust_established: false, .. }));
-            crate::crypto::verify_trusted_pair_decision(&decision, &exporter, &request_id, &host_peer.identity_public_key).unwrap();
-            let keys = SessionKeys::client(&stream, &request_id).unwrap();
-            client_logical.connect(ByteStream::new(stream), &host_peer, TransportKind::Lan, keys.candidate_exporter().value()).await.unwrap()
-        };
-        let (a, b) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(host, candidate) }).await.unwrap();
-        assert!(host_logical.has(TransportKind::Lan) && client_logical.has(TransportKind::Lan));
-        assert!(config.trusted_devices.is_empty() && slot.lock().unwrap().active().is_none());
-        drop(a); drop(b); assert!(host_logical.is_open() && client_logical.is_open());
-    }
-
     #[test]
     fn input_backend_generation_restarts_the_input_task() {
         let input = InputRuntimeOptions {
             mode: InputMode::Receive,
-            path: synly_core::transport::routing::PathPolicy::PreferBluetooth,
             edge: ScreenEdge::Right,
             hotkey: Hotkey::DEFAULT.parse().unwrap(),
             reverse_mouse_wheel: false,
@@ -3704,9 +3516,6 @@ mod tests {
 
         assert!(!input_task_restart_required(&input, &input, 3, 3));
         assert!(input_task_restart_required(&input, &input, 3, 4));
-        let mut changed_path = input.clone();
-        changed_path.path = synly_core::transport::routing::PathPolicy::LanOnly;
-        assert!(input_task_restart_required(&input, &changed_path, 3, 3));
         let mut changed_mode = input.clone();
         changed_mode.cursor_mode = crate::input::CursorMode::Game;
         assert!(input_task_restart_required(&input, &changed_mode, 3, 3));
@@ -4158,7 +3967,6 @@ mod tests {
                 discovery: DiscoveryConfig::default(),
                 input: InputRuntimeOptions {
                     mode: InputMode::Off,
-                    path: synly_core::transport::routing::PathPolicy::PreferBluetooth,
                     edge: ScreenEdge::Right,
                     hotkey: Hotkey::DEFAULT.parse().unwrap(),
                     reverse_mouse_wheel: false,
@@ -4172,7 +3980,6 @@ mod tests {
                     cursor_mode: crate::input::CursorMode::Desktop,
                 },
                 clipboard: ClipboardRuntimeOptions {
-                    path: synly_core::transport::routing::PathPolicy::Auto,
                     max_file_bytes: 1,
                     max_cache_bytes: None,
                     cache_dir: std::path::PathBuf::from("."),

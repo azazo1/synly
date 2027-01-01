@@ -43,7 +43,6 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputRuntimeOptions {
     pub mode: InputMode,
-    pub path: synly_core::transport::routing::PathPolicy,
     pub edge: ScreenEdge,
     pub hotkey: Hotkey,
     pub reverse_mouse_wheel: bool,
@@ -2335,7 +2334,6 @@ mod tests {
     fn test_input_options(edge: ScreenEdge) -> InputRuntimeOptions {
         InputRuntimeOptions {
             mode: InputMode::Send,
-            path: synly_core::transport::routing::PathPolicy::PreferBluetooth,
             edge,
             hotkey: Hotkey::DEFAULT.parse().unwrap(),
             reverse_mouse_wheel: false,

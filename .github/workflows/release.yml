@@ -256,20 +256,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libgtk-3-dev libopus-dev libxdo-dev libsdl2-dev patchelf
 
-      - name: 验证 macOS 蓝牙 SDP 与原生桥接回归
-        if: matrix.platform == 'macos'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p .tmp/bluetooth-tests
-          clang -fobjc-arc -fblocks -mmacosx-version-min=14.0 -fsanitize=address,undefined -fno-sanitize-recover=all -g -Wall -Wextra -Werror crates/synly-core/native/tests/bridge.m -framework Foundation -framework CoreFoundation -framework CoreBluetooth -framework IOBluetooth -o .tmp/bluetooth-tests/bridge
-          .tmp/bluetooth-tests/bridge
-
-      - name: 验证 macOS 配对枚举进程协议与取消清理
-        if: matrix.platform == 'macos'
-        shell: bash
-        run: cargo test --locked --target "${{ matrix.target }}" -p synly-core bluetooth::macos::paired::tests
-
       - name: Build release binary
         env:
           SYNLY_BUILD_VERSION: v${{ needs.version.outputs.build_version }}
@@ -278,7 +264,7 @@ jobs:
         shell: bash
         run: cargo build --locked --release --target "${{ matrix.target }}" --features sdl2-audio
 
-      - name: 验证蓝牙发现逐项发布, 信任复用与链路心跳回归
+      - name: 验证局域网传输与输入心跳
         if: matrix.platform == 'linux' && matrix.arch == 'x86_64'
         env:
           SYNLY_BUILD_VERSION: v${{ needs.version.outputs.build_version }}
@@ -287,10 +273,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --release --target "${{ matrix.target }}" --features sdl2-audio --bin synly core::bluetooth_discovery::tests
-          cargo test --locked --release --target "${{ matrix.target }}" --features sdl2-audio --bin synly app::bluetooth::tests
           cargo test --locked --release --target "${{ matrix.target }}" --features sdl2-audio --lib input::runtime::tests::sender_keeps_heartbeating
-          cargo test --locked --release --target "${{ matrix.target }}" -p synly-core bluetooth::session::tests
+          cargo test --locked --release --target "${{ matrix.target }}" -p synly-core transport::
 
       - name: Validate Linux binary
         if: matrix.platform == 'linux'

@@ -4,21 +4,31 @@ import org.json.JSONObject
 
 // 导入格式版本独立于应用版本和本机 SharedPreferences schema.
 internal object ConfigBackupMigrations {
-    const val VERSION = 3
+    const val VERSION = 4
     fun apply(root: JSONObject) {
         val previous = root.optInt("version", 0)
         require(previous in 1..VERSION) { "不支持的配置备份版本" }
-        if (previous < 2) {
+        if (previous < VERSION) {
             root.optJSONObject("settings")?.let { settings ->
-                if (!settings.has("bluetooth_enabled")) settings.put("bluetooth_enabled", false)
+                settings.remove("bluetooth_enabled")
+                settings.remove("clipboard_path")
+                settings.optJSONObject("last_target")?.let { settings.put("last_target", lanTarget(it) ?: JSONObject.NULL) }
+                settings.optJSONArray("recent_targets")?.let { settings.put("recent_targets", lanTargets(it)) }
             }
-            root.put("version", 2)
+            root.put("version", VERSION)
         }
-        if (previous < 3) {
-            root.optJSONObject("settings")?.let { settings ->
-                if (!settings.has("clipboard_path")) settings.put("clipboard_path", "AUTO")
-            }
-            root.put("version", 3)
-        }
+    }
+
+    fun lanTarget(target: JSONObject?): JSONObject? {
+        if (target == null) return null
+        val legacy = target.remove("bluetooth_address")
+        if (legacy is String && legacy.isNotBlank() && target.optInt("port", 0) == 0) return null
+        return target
+    }
+
+    fun lanTargets(array: org.json.JSONArray): org.json.JSONArray {
+        val result = org.json.JSONArray()
+        for (i in 0 until array.length()) lanTarget(array.optJSONObject(i))?.let { result.put(it) }
+        return result
     }
 }

@@ -105,7 +105,6 @@ private fun HomeScreen(onOpenSettings: () -> Unit, onOpenLogs: () -> Unit) {
     var pin by remember { mutableStateOf("") }
     var settings by remember { mutableStateOf(SettingsStore.load(context)) }
     val scope = rememberCoroutineScope()
-    val requestBluetoothPermission = rememberBluetoothPermissionRequest(SynlyEngine::publishMessage)
     var batteryIgnored by remember { mutableStateOf(false) }
     var revealReceived by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -157,10 +156,7 @@ private fun HomeScreen(onOpenSettings: () -> Unit, onOpenLogs: () -> Unit) {
                     StatusCard(
                         state = uiState.state,
                         targetLabel = uiState.targetLabel,
-                        onClick = {
-                            if (SettingsStore.load(context).lastTarget?.bluetoothAddress != null) requestBluetoothPermission { SynlyEngine.reconnect(context) }
-                            else SynlyEngine.reconnect(context)
-                        },
+                        onClick = { SynlyEngine.reconnect(context) },
                         modifier = Modifier.weight(1f),
                     )
                     Button(
@@ -175,23 +171,17 @@ private fun HomeScreen(onOpenSettings: () -> Unit, onOpenLogs: () -> Unit) {
                 }
             }
 
-            uiState.transportSummary?.let { summary ->
-                item { Text(summary, style = MaterialTheme.typography.bodySmall) }
-            }
-
             uiState.lastMessage?.let { message ->
                 item { Text(message, color = MaterialTheme.colorScheme.error) }
             }
-
-            item { BluetoothDevices(busy = uiState.state != null, recentTargets = settings.recentTargets) { target -> connectSync(context, target) } }
 
             item {
                 Card {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("局域网设备", style = MaterialTheme.typography.titleMedium)
-                        if (settings.recentTargets.any { it.bluetoothAddress == null }) {
+                        if (settings.recentTargets.isNotEmpty()) {
                             Text("最近连接", style = MaterialTheme.typography.titleSmall)
-                            settings.recentTargets.filter { it.bluetoothAddress == null }.forEach { target ->
+                            settings.recentTargets.forEach { target ->
                                 RecentTargetCard(
                                     label = SynlyEngine.targetLabel(context, target),
                                     target = target,
@@ -411,10 +401,6 @@ private fun HomeScreen(onOpenSettings: () -> Unit, onOpenLogs: () -> Unit) {
                 }
             }
         }
-    }
-
-    uiState.bluetoothAuthorization?.let { request ->
-        BluetoothAuthorizationDialog(request)
     }
 
     uiState.pinRequest?.let { request ->

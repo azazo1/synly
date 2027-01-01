@@ -18,14 +18,12 @@ import uniffi.synly_core.FfiClientState
 import uniffi.synly_core.FfiClientTarget
 import uniffi.synly_core.FfiClipboardFile
 import uniffi.synly_core.FfiClipboardMode
-import uniffi.synly_core.FfiPathPolicy
 import uniffi.synly_core.FfiDiscoveryConfig
 import uniffi.synly_core.FfiDiscoveredPeer
 import uniffi.synly_core.FfiLogListener
 import uniffi.synly_core.browseDevices
 import uniffi.synly_core.initTracing
 import uniffi.synly_core.startClient
-import uniffi.synly_core.registerBluetoothProvider
 
 object SynlyEngine {
     private const val TAG = "Synly"
@@ -88,8 +86,6 @@ object SynlyEngine {
             if (initialized) return
             runCatching { initTracing(logListener) }
                 .onFailure { SynlyLog.w(TAG, "初始化 tracing 失败", it) }
-            runCatching { registerBluetoothProvider(BluetoothBackend(context.applicationContext)) }
-                .onFailure { SynlyLog.w(TAG, "初始化系统蓝牙提供者失败, 局域网仍可使用", it) }
             initialized = true
         }
     }
@@ -109,12 +105,6 @@ object SynlyEngine {
             SynlyLog.i(TAG, "目标设备未变化, 忽略重复连接请求")
             return
         }
-        if (target.bluetoothAddress != null && BluetoothBackend.runtimePermissions().any {
-            context.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        }) {
-            publishMessage("附近设备权限未授予, 请在蓝牙设备列表授权后连接")
-            return
-        }
         retireClient()
         val generation = clientGeneration
         currentTarget = target
@@ -123,11 +113,8 @@ object SynlyEngine {
                 state = FfiClientState.CONNECTING,
                 connectedDevice = null,
                 lastMessage = null,
-                transportSummary = null,
-                bluetoothAvailable = false,
                 targetLabel = targetLabel(context, target),
                 pinRequest = null,
-                bluetoothAuthorization = null,
                 canSend = false,
                 canReceive = false,
             )
@@ -172,21 +159,18 @@ object SynlyEngine {
             maxFrameDataLen = 128u * 1024u * 1024u,
             maxClipboardBinaryLen = settings.maxClipboardBytes.toUInt(),
             clipboardMode = settings.clipboardMode,
-            clipboardPath = settings.clipboardPath,
             instanceName = null,
             requestTrust = true,
-            bluetoothEnabled = settings.bluetoothEnabled,
             discovery = discoveryConfig(settings),
         )
         val ffiTarget = FfiClientTarget(
             addresses = target.addresses,
             port = target.port.toUShort(),
             peerDeviceId = target.peerDeviceId,
-            bluetoothAddress = target.bluetoothAddress,
         )
         runCatching {
             handle = startClient(config, ffiTarget, listener(generation))
-            SynlyLog.i(TAG, "客户端已启动: ${target.bluetoothAddress ?: "${target.addresses.joinToString()}:${target.port}"}")
+            SynlyLog.i(TAG, "客户端已启动: ${target.addresses.joinToString()}:${target.port}")
         }.onFailure { error ->
             retireClient()
             SynlyLog.e(TAG, "启动客户端失败", error)
@@ -235,22 +219,11 @@ object SynlyEngine {
                 state = null,
                 connectedDevice = null,
                 targetLabel = null,
-                transportSummary = null,
-                bluetoothAvailable = false,
                 pinRequest = null,
-                bluetoothAuthorization = null,
                 canSend = false,
                 canReceive = false,
             )
         }
-    }
-
-    @Synchronized
-    fun authorizeBluetooth(requestId: String, accepted: Boolean, remember: Boolean) {
-        if (_uiState.value.bluetoothAuthorization?.requestId != requestId) return
-        runCatching { handle?.authorizeBluetooth(requestId, accepted, remember) }
-            .onFailure { SynlyLog.e(TAG, "提交蓝牙应用授权失败", it) }
-        _uiState.update { it.copy(bluetoothAuthorization = null) }
     }
 
     fun submitPin(pin: String) {
@@ -260,10 +233,6 @@ object SynlyEngine {
 
     fun cancelPin() {
         runCatching { handle?.cancelPin() }
-    }
-
-    fun setClipboardPath(policy: FfiPathPolicy) {
-        runCatching { handle?.setClipboardPath(policy) }.onFailure { SynlyLog.e(TAG, "更新剪贴板路径失败", it) }
     }
 
     fun setClipboardMode(mode: FfiClipboardMode) {
@@ -281,9 +250,6 @@ object SynlyEngine {
             .onFailure { SynlyLog.e(TAG, "发送剪贴板失败", it) }
             .isSuccess && handle != null
     }
-
-    @Synchronized
-    fun hasBluetoothPath(): Boolean = currentTarget?.bluetoothAddress != null || _uiState.value.bluetoothAvailable
 
     fun canSend(): Boolean = _uiState.value.canSend
 
@@ -321,23 +287,9 @@ object SynlyEngine {
     }
 
     @Synchronized
-    fun setBluetoothEnabled(context: Context, enabled: Boolean) {
-        val settings = SettingsStore.load(context)
-        if (settings.bluetoothEnabled == enabled) return
-        SettingsStore.save(context, settings.copy(bluetoothEnabled = enabled))
-        if (currentTarget != null) restartClient(context, requireAutoReconnect = false)
-    }
-
-    @Synchronized
     fun connect(context: Context, target: SynlyTarget): Boolean {
-        if (target.bluetoothAddress != null && BluetoothBackend.runtimePermissions().any {
-            context.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        }) {
-            publishMessage("附近设备权限未授予, 请在蓝牙设备列表授权后连接")
-            return false
-        }
         val settings = SettingsStore.load(context)
-        SettingsStore.save(context, settings.copy(lastTarget = target, bluetoothEnabled = settings.bluetoothEnabled || target.bluetoothAddress != null))
+        SettingsStore.save(context, settings.copy(lastTarget = target))
         start(context, allowAutoReconnect = false)
         return currentTarget == target
     }
@@ -347,7 +299,7 @@ object SynlyEngine {
             ?.let { id ->
                 TrustedDeviceStore.list(context).firstOrNull { it.deviceId == id }?.deviceName
             }
-        return trustedName ?: target.bluetoothAddress?.let { "蓝牙 $it" } ?: "${target.addresses.joinToString(", ")}:${target.port}"
+        return trustedName ?: "${target.addresses.joinToString(", ")}:${target.port}"
     }
 
     private fun rememberConnectedAddress(
@@ -360,13 +312,6 @@ object SynlyEngine {
         val target = settings.lastTarget ?: return
         if (target != currentTarget) return
         if (target.peerDeviceId != null && target.peerDeviceId != remoteDeviceId) return
-        if (target.bluetoothAddress != null) {
-            val updated = target.copy(peerDeviceId = remoteDeviceId)
-            val recent = listOf(updated) + settings.recentTargets.filter { it.bluetoothAddress != target.bluetoothAddress }
-            SettingsStore.save(context, settings.copy(lastTarget = updated, recentTargets = recent))
-            currentTarget = updated
-            return
-        }
         val normalized = address?.trim()?.takeIf { it.isNotEmpty() }
             ?: target.addresses.firstOrNull()
             ?: return
@@ -417,14 +362,6 @@ object SynlyEngine {
                 }
             }
 
-            is FfiClientEvent.BluetoothAuthorizationRequired -> {
-                _uiState.update { it.copy(pinRequest = null, bluetoothAuthorization = BluetoothAuthorization(
-                    requestId = event.requestId, displayName = event.remote.deviceName, deviceId = event.remote.deviceId,
-                    fingerprint = event.fingerprint, systemAddress = event.systemAddress,
-                    changedIdentity = event.changedIdentity, capabilitiesSummary = event.capabilitiesSummary,
-                )) }
-            }
-
             is FfiClientEvent.Connected -> {
                 rememberConnectedAddress(event.remoteAddress, event.remotePort?.toInt(), event.remote.deviceId)
                 _uiState.update {
@@ -433,17 +370,11 @@ object SynlyEngine {
                         connectedDevice = event.remote.deviceName,
                         targetLabel = event.remote.deviceName,
                         pinRequest = null,
-                        bluetoothAuthorization = null,
                         lastMessage = null,
                         canSend = event.clientToHost,
                         canReceive = event.hostToClient,
                     )
                 }
-            }
-
-            is FfiClientEvent.TransportChanged -> {
-                val links = listOfNotNull(if (event.lanAvailable) "局域网" else null, if (event.bluetoothAvailable) "蓝牙" else null).joinToString(" + ")
-                _uiState.update { it.copy(bluetoothAvailable = event.bluetoothAvailable, transportSummary = "主控制 ${event.primary} / 已接入 $links / 剪贴板 ${event.clipboardStatus}") }
             }
 
             is FfiClientEvent.ClipboardReceived -> {
@@ -495,10 +426,7 @@ object SynlyEngine {
                     it.copy(
                         state = null,
                         connectedDevice = null,
-                        transportSummary = null,
-                        bluetoothAvailable = false,
                         pinRequest = null,
-                        bluetoothAuthorization = null,
                         canSend = false,
                         canReceive = false,
                     )

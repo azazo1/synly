@@ -10,13 +10,13 @@ use uuid::Uuid;
 
 const FRAME_CONTROL: u8 = 1;
 const FRAME_CLIPBOARD_META: u8 = 3;
-const FRAME_CLIPBOARD_CHUNK: u8 = 4;
+mod clipboard_stream;
 const DEFAULT_MAX_META_LEN: usize = 20 * 1024 * 1024;
 const DEFAULT_MAX_FRAME_DATA_LEN: usize = 128 * 1024 * 1024;
 const DEFAULT_MAX_CLIPBOARD_BINARY_LEN: usize = 100 * 1024 * 1024;
-const CLIPBOARD_STREAM_CHUNK_SIZE: usize = 1024 * 1024;
+const CLIPBOARD_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
-pub const PROTOCOL_VERSION: u16 = 22;
+pub const PROTOCOL_VERSION: u16 = 23;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -178,13 +178,10 @@ pub enum ControlMessage {
     Goodbye,
     InputMuxOffer { epoch: CapabilityEpoch, generation: Uuid },
     InputMuxReady { epoch: CapabilityEpoch, generation: Uuid },
-    TransportState { generation: u64, available: crate::transport::routing::AvailableLinks, input_policy: crate::transport::routing::PathPolicy, clipboard_policy: crate::transport::routing::PathPolicy },
     InputPath { epoch: CapabilityEpoch, generation: Uuid, message: crate::transport::routing::RouteMessage },
     InputPathFailed { epoch: CapabilityEpoch, generation: Uuid },
     ClipboardApplied { stamp: crate::transport::clipboard::ClipboardStamp },
     ClipboardRejected { stamp: crate::transport::clipboard::ClipboardStamp },
-    ClipboardPath { epoch: CapabilityEpoch, generation: Uuid, message: crate::transport::routing::RouteMessage },
-    ClipboardPathFailed { epoch: CapabilityEpoch, generation: Uuid },
     /// 对端请求重建输入子流: 收到后停止当前输入任务, 由 host 重新发起四阶段协商.
     InputReset { epoch: CapabilityEpoch },
 }
@@ -212,14 +209,13 @@ pub struct ClipboardFile {
 #[derive(Clone)]
 pub struct ClipboardTransfer {
     pub stamp: crate::transport::clipboard::ClipboardStamp,
-    pub route_epoch: u64,
     pub payload: std::sync::Arc<ClipboardPayload>,
 }
 impl ClipboardTransfer {
-    pub fn validate(&self) -> Result<()> { self.stamp.validate()?; if self.route_epoch == 0 { bail!("剪贴板路径代次为空"); } Ok(()) }
+    pub fn validate(&self) -> Result<()> { self.stamp.validate() }
 }
 impl std::fmt::Debug for ClipboardTransfer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("ClipboardTransfer").field("stamp", &self.stamp).field("route_epoch", &self.route_epoch).finish_non_exhaustive() }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("ClipboardTransfer").field("stamp", &self.stamp).finish_non_exhaustive() }
 }
 #[derive(Clone, Debug)]
 pub enum Frame {
@@ -261,19 +257,11 @@ struct ClipboardFileMeta {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ClipboardTransferHeader {
-    pub transfer_id: Uuid,
-    pub sequence: u64,
-    pub route_epoch: u64,
+    pub stamp: Option<crate::transport::clipboard::ClipboardStamp>,
     pub payload: ClipboardPayloadMeta,
     pub binary_len: u64,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct ClipboardChunkHeader {
-    pub transfer_id: Uuid,
-    pub offset: u64,
-    pub final_chunk: bool,
-}
 
 #[derive(Debug)]
 pub struct FrameSizeLimitError {
@@ -322,44 +310,6 @@ impl ClipboardPayload {
         self.files.iter().fold(image_len, |total, file| total.saturating_add(file.bytes.len()))
     }
 
-    fn to_wire(&self) -> Result<(ClipboardPayloadMeta, Vec<u8>)> {
-        let mut data = Vec::with_capacity(self.total_binary_size());
-        let image = self.image.as_ref().map(|image| append_binary(&mut data, &image.png_bytes)).transpose()?;
-        let files = self.files.iter().map(|file| {
-            Ok(ClipboardFileMeta { name: file.name.clone(), data: append_binary(&mut data, &file.bytes)? })
-        }).collect::<Result<Vec<_>>>()?;
-        let meta = ClipboardPayloadMeta { text: self.text.clone(), rich_text: self.rich_text.clone(), html: self.html.clone(), image, files };
-        Ok((meta, data))
-    }
-
-    fn from_wire(meta: ClipboardPayloadMeta, data: Vec<u8>) -> Result<Self> {
-        let image = meta
-            .image
-            .map(|binary| {
-                read_binary(&data, binary).map(|bytes| ClipboardImage {
-                    png_bytes: bytes.to_vec(),
-                })
-            })
-            .transpose()?;
-        let files = meta
-            .files
-            .into_iter()
-            .map(|file| {
-                Ok(ClipboardFile {
-                    name: file.name,
-                    bytes: read_binary(&data, file.data)?.to_vec(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(Self {
-            text: meta.text,
-            rich_text: meta.rich_text,
-            html: meta.html,
-            image,
-            files,
-        })
-    }
 }
 
 pub fn encode_payload<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -379,14 +329,6 @@ pub fn frame_size_limit_message(err: &anyhow::Error) -> Option<String> {
 struct RawFrame {
     frame_type: u8,
     meta: Vec<u8>,
-    data: Vec<u8>,
-}
-
-fn finish_clipboard(header: ClipboardTransferHeader, binary: Vec<u8>) -> Result<Frame> {
-    let payload = ClipboardPayload::from_wire(header.payload, binary)?;
-    if header.sequence == 0 && header.route_epoch == 0 { return Ok(Frame::Clipboard(payload)); }
-    let transfer = ClipboardTransfer { stamp: crate::transport::clipboard::ClipboardStamp { id: header.transfer_id, sequence: header.sequence }, route_epoch: header.route_epoch, payload: std::sync::Arc::new(payload) };
-    transfer.validate()?; Ok(Frame::ClipboardTransfer(transfer))
 }
 
 impl<R> FrameReader<R> {
@@ -425,25 +367,18 @@ where
     }
 
     async fn read_frame_kind(&mut self, expected: Option<u8>) -> Result<Frame> {
-        let raw = self.read_raw_frame_kind(expected).await?;
-
-        match raw.frame_type {
-            FRAME_CONTROL => {
-                if !raw.data.is_empty() {
-                    bail!("control frame unexpectedly carried binary data");
+        loop {
+            let raw = self.read_raw_frame_kind(expected).await?;
+            match raw.frame_type {
+                FRAME_CONTROL => return Ok(Frame::Control(decode_payload(&raw.meta, "控制帧解码失败")?)),
+                FRAME_CLIPBOARD_META => {
+                    if let Some(frame) = self.read_clipboard_frame(raw, expected.is_some()).await? {
+                        return Ok(frame);
+                    }
                 }
-                let message: ControlMessage =
-                    decode_payload(&raw.meta, "failed to decode control frame")?;
-                Ok(Frame::Control(message))
+                other => bail!("未知的帧类型: {other}"),
             }
-            FRAME_CLIPBOARD_META => self.read_clipboard_frame(raw).await,
-            FRAME_CLIPBOARD_CHUNK => bail!("unexpected clipboard chunk without clipboard header"),
-            other => bail!("unknown frame type {}", other),
         }
-    }
-
-    async fn read_raw_frame(&mut self) -> Result<RawFrame> {
-        self.read_raw_frame_kind(None).await
     }
 
     async fn read_raw_frame_kind(&mut self, expected: Option<u8>) -> Result<RawFrame> {
@@ -463,87 +398,12 @@ where
             self.limits.max_frame_data_len,
         )?;
 
+        if data_len != 0 { bail!("控制帧和剪贴板头不允许附带二进制体"); }
         let mut meta = vec![0u8; meta_len];
         self.inner.read_exact(&mut meta).await?;
-        let mut data = vec![0u8; data_len];
-        self.inner.read_exact(&mut data).await?;
-
-        Ok(RawFrame {
-            frame_type,
-            meta,
-            data,
-        })
+        Ok(RawFrame { frame_type, meta })
     }
 
-    async fn read_clipboard_frame(&mut self, raw: RawFrame) -> Result<Frame> {
-        if !raw.data.is_empty() {
-            bail!("clipboard metadata frame unexpectedly carried binary data");
-        }
-
-        let header: ClipboardTransferHeader =
-            decode_payload(&raw.meta, "failed to decode clipboard transfer header")?;
-        if header.transfer_id.is_nil() { bail!("剪贴板传输 ID 为空"); }
-        if header.sequence != 0 || header.route_epoch != 0 {
-            crate::transport::clipboard::ClipboardStamp { id: header.transfer_id, sequence: header.sequence }.validate()?;
-            if header.route_epoch == 0 { bail!("剪贴板路径代次为空"); }
-        }
-        let binary_len = usize::try_from(header.binary_len)
-            .context("clipboard binary length overflowed usize")?;
-        ensure_len(
-            "incoming clipboard binary payload",
-            binary_len,
-            self.limits.max_clipboard_binary_len,
-        )?;
-
-        if binary_len == 0 {
-            return finish_clipboard(header, Vec::new());
-        }
-
-        let mut binary = Vec::with_capacity(binary_len);
-        let mut expected_offset = 0u64;
-
-        loop {
-            let chunk = self.read_raw_frame().await?;
-            if chunk.frame_type != FRAME_CLIPBOARD_CHUNK {
-                bail!("clipboard transfer was interrupted by a non-chunk frame");
-            }
-
-            let chunk_header: ClipboardChunkHeader =
-                decode_payload(&chunk.meta, "failed to decode clipboard chunk header")?;
-            if chunk_header.transfer_id != header.transfer_id {
-                bail!("clipboard transfer id mismatch");
-            }
-            if chunk_header.offset != expected_offset {
-                bail!(
-                    "clipboard chunk offset mismatch: expected {}, got {}",
-                    expected_offset,
-                    chunk_header.offset
-                );
-            }
-            if chunk.data.is_empty() {
-                bail!("clipboard chunk unexpectedly carried no data");
-            }
-
-            expected_offset = expected_offset
-                .checked_add(chunk.data.len() as u64)
-                .context("clipboard chunk offset overflowed")?;
-            if expected_offset > header.binary_len {
-                bail!("clipboard transfer exceeded announced length");
-            }
-            binary.extend_from_slice(&chunk.data);
-
-            if chunk_header.final_chunk {
-                if expected_offset != header.binary_len {
-                    bail!(
-                        "clipboard transfer ended early: expected {}, got {}",
-                        header.binary_len,
-                        expected_offset
-                    );
-                }
-                return finish_clipboard(header, binary);
-            }
-        }
-    }
 }
 
 impl<W> FrameWriter<W>
@@ -551,37 +411,22 @@ where
     W: AsyncWrite + Unpin,
 {
     pub async fn write_frame(&mut self, frame: Frame) -> Result<()> {
+        self.write_interruptible(frame, || false).await
+    }
+
+    pub(crate) async fn write_interruptible(&mut self, frame: Frame, cancelled: impl Fn() -> bool) -> Result<()> {
         match frame {
             Frame::Control(message) => {
                 let meta = encode_payload(&message)?;
                 self.write_raw_frame(FRAME_CONTROL, &meta, &[]).await?;
             }
-            Frame::Clipboard(payload) => self.write_clipboard(&payload, Uuid::new_v4(), 0, 0).await?,
+            Frame::Clipboard(payload) => self.write_clipboard(&payload, None, &cancelled).await?,
             Frame::ClipboardTransfer(transfer) => {
                 transfer.validate()?;
-                self.write_clipboard(&transfer.payload, transfer.stamp.id, transfer.stamp.sequence, transfer.route_epoch).await?;
+                self.write_clipboard(&transfer.payload, Some(transfer.stamp), &cancelled).await?;
             }
         }
         self.inner.flush().await?;
-        Ok(())
-    }
-
-    async fn write_clipboard(&mut self, payload: &ClipboardPayload, transfer_id: Uuid, sequence: u64, route_epoch: u64) -> Result<()> {
-        ensure_len("clipboard binary payload", payload.total_binary_size(), self.limits.max_clipboard_binary_len)?;
-        // 所有限制必须在元数据头写出前验证, 避免拒绝载荷后留下半帧并损坏下一条控制消息.
-        if payload.total_binary_size() > 0 {
-            ensure_len("frame data", payload.total_binary_size().min(CLIPBOARD_STREAM_CHUNK_SIZE), self.limits.max_frame_data_len)?;
-            let chunk_meta = encode_payload(&ClipboardChunkHeader { transfer_id, offset: 0, final_chunk: false })?;
-            ensure_len("frame metadata", chunk_meta.len(), self.limits.max_meta_len)?;
-        }
-        let (meta, data) = payload.to_wire()?;
-        let meta = encode_payload(&ClipboardTransferHeader { transfer_id, sequence, route_epoch, payload: meta, binary_len: u64::try_from(data.len()).context("clipboard payload length overflowed u64")? })?;
-        self.write_raw_frame(FRAME_CLIPBOARD_META, &meta, &[]).await?;
-        for (index, chunk) in data.chunks(CLIPBOARD_STREAM_CHUNK_SIZE).enumerate() {
-            let offset = index.checked_mul(CLIPBOARD_STREAM_CHUNK_SIZE).context("clipboard chunk offset overflowed")?;
-            let meta = encode_payload(&ClipboardChunkHeader { transfer_id, offset: u64::try_from(offset).context("clipboard chunk offset overflowed u64")?, final_chunk: offset + chunk.len() >= data.len() })?;
-            self.write_raw_frame(FRAME_CLIPBOARD_CHUNK, &meta, chunk).await?;
-        }
         Ok(())
     }
 
@@ -605,26 +450,6 @@ fn ensure_len(context: &'static str, actual: usize, limit: usize) -> Result<()> 
         return Err(FrameSizeLimitError::new(context, actual, limit).into());
     }
     Ok(())
-}
-
-fn append_binary(data: &mut Vec<u8>, bytes: &[u8]) -> Result<ClipboardBinaryMeta> {
-    let offset = data.len();
-    data.extend_from_slice(bytes);
-    let len = bytes.len();
-    let offset = u64::try_from(offset).context("clipboard payload offset overflowed u64")?;
-    let len = u64::try_from(len).context("clipboard payload length overflowed u64")?;
-    Ok(ClipboardBinaryMeta { offset, len })
-}
-
-fn read_binary(data: &[u8], meta: ClipboardBinaryMeta) -> Result<&[u8]> {
-    let start =
-        usize::try_from(meta.offset).context("clipboard payload offset overflowed usize")?;
-    let len = usize::try_from(meta.len).context("clipboard payload length overflowed usize")?;
-    let end = start
-        .checked_add(len)
-        .context("clipboard payload range overflowed")?;
-    data.get(start..end)
-        .with_context(|| format!("clipboard payload range {start}..{end} out of bounds"))
 }
 
 #[cfg(test)]
@@ -692,8 +517,8 @@ mod tests {
         assert!(serde_json::from_value::<ControlMessage>(missing_id).is_err());
     }
 
-    #[test]
-    fn clipboard_payload_roundtrip_preserves_binary_content() {
+    #[tokio::test]
+    async fn clipboard_payload_roundtrip_preserves_binary_content() {
         let payload = ClipboardPayload {
             text: Some("hello".to_string()),
             rich_text: Some("{\\rtf1 hello}".to_string()),
@@ -713,8 +538,9 @@ mod tests {
             ],
         };
 
-        let (meta, data) = payload.to_wire().unwrap();
-        let decoded = ClipboardPayload::from_wire(meta, data).unwrap();
+        let mut wire = Vec::new();
+        super::FrameWriter::new(&mut wire).write_frame(Frame::Clipboard(payload.clone())).await.unwrap();
+        let Frame::Clipboard(decoded) = super::FrameReader::new(wire.as_slice()).read_frame().await.unwrap() else { panic!() };
         assert_eq!(decoded, payload);
     }
 
@@ -728,8 +554,7 @@ mod tests {
             files: vec![],
         };
 
-        let err = ClipboardPayload::from_wire(meta, vec![1, 2, 3]).unwrap_err();
-        assert!(err.to_string().contains("out of bounds"));
+        assert!(meta.validate_layout(3).is_err());
     }
 
     #[test]
@@ -813,18 +638,19 @@ mod tests {
     #[tokio::test]
     async fn reliable_clipboard_wire_preserves_stamp_and_never_returns_partial_delivery() {
         let stamp = crate::transport::clipboard::ClipboardStamp { id: uuid::Uuid::new_v4(), sequence: 7 };
-        let transfer = super::ClipboardTransfer { stamp, route_epoch: 3, payload: std::sync::Arc::new(ClipboardPayload { text: Some("正文".to_owned()), rich_text: None, html: None, image: None, files: vec![ClipboardFile { name: "payload.bin".to_owned(), bytes: vec![0x51; 256 * 1024] }] }) };
+        let transfer = super::ClipboardTransfer { stamp, payload: std::sync::Arc::new(ClipboardPayload { text: Some("正文".to_owned()), rich_text: None, html: None, image: None, files: vec![ClipboardFile { name: "payload.bin".to_owned(), bytes: vec![0x51; 256 * 1024] }] }) };
         let mut bytes = Vec::new(); super::FrameWriter::new(&mut bytes).write_frame(super::Frame::ClipboardTransfer(transfer.clone())).await.unwrap();
         let super::Frame::ClipboardTransfer(received) = super::FrameReader::new(bytes.as_slice()).read_frame_on_lane(true).await.unwrap() else { panic!("应保留稳定交付身份") };
-        assert_eq!(received.stamp, stamp); assert_eq!(received.route_epoch, 3); assert_eq!(received.payload, transfer.payload);
+        assert_eq!(received.stamp, stamp); assert_eq!(received.payload, transfer.payload);
         assert!(super::FrameReader::new(&bytes[..bytes.len() - 3]).read_frame_on_lane(true).await.is_err());
         assert!(super::FrameReader::new(bytes.as_slice()).read_frame_on_lane(false).await.is_err());
     }
     #[tokio::test]
     async fn invalid_clipboard_stamp_is_rejected_without_waiting_for_announced_binary_body() {
-        for (id, sequence, route_epoch) in [(uuid::Uuid::nil(), 1, 1), (uuid::Uuid::new_v4(), 1, 0), (uuid::Uuid::new_v4(), 0, 1)] {
+        use crate::transport::clipboard::ClipboardStamp;
+        for stamp in [None, Some(ClipboardStamp { id: uuid::Uuid::nil(), sequence: 1 }), Some(ClipboardStamp { id: uuid::Uuid::new_v4(), sequence: 0 })] {
             let (sender, receiver) = tokio::io::duplex(1024);
-            let header = super::ClipboardTransferHeader { transfer_id: id, sequence, route_epoch, payload: super::ClipboardPayloadMeta { text: None, rich_text: None, html: None, image: None, files: vec![] }, binary_len: 1024 * 1024 };
+            let header = super::ClipboardTransferHeader { stamp, payload: super::ClipboardPayloadMeta { text: None, rich_text: None, html: None, image: Some(super::ClipboardBinaryMeta { offset: 0, len: 1024 * 1024 }), files: vec![] }, binary_len: 1024 * 1024 };
             let mut writer = super::FrameWriter::new(sender); writer.write_raw_frame(super::FRAME_CLIPBOARD_META, &super::encode_payload(&header).unwrap(), &[]).await.unwrap();
             let result = tokio::time::timeout(std::time::Duration::from_secs(1), super::FrameReader::new(receiver).read_frame_on_lane(true)).await.unwrap(); assert!(result.is_err());
             drop(writer);

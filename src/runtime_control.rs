@@ -42,15 +42,9 @@ pub struct RuntimePeerSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransportStatus {
-    pub primary: synly_core::transport::routing::TransportKind,
-    pub available: synly_core::transport::routing::AvailableLinks,
-    pub input: synly_core::transport::routing::RouteChoice,
     pub input_running: bool,
-    pub clipboard: Option<synly_core::transport::routing::TransportKind>,
-    pub clipboard_choice: synly_core::transport::routing::RouteChoice,
-    pub clipboard_switching: bool,
-    pub clipboard_failed: bool,
-    pub audio: Option<synly_core::transport::routing::TransportKind>,
+    pub clipboard_enabled: bool,
+    pub audio_running: bool,
     pub audio_waiting: bool,
     pub audio_failed: bool,
     pub audio_unavailable: bool,

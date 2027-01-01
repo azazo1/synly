@@ -1,35 +1,9 @@
-//! 输入路径握手与副承载选择, 主控制连接始终保持不变.
+//! LAN 输入子流的重置和代次协商.
 use super::*;
-use synly_core::transport::routing::{AvailableLinks, PathPolicy, RouteChoice, RouteMessage, FunctionalChannel};
-use synly_core::transport::{logical::SecondaryTunnel, generation::GenerationLane};
+use synly_core::transport::routing::{RouteMessage, FunctionalChannel};
+#[cfg(test)]
+use synly_core::transport::generation::GenerationLane;
 
-pub(super) fn available(primary: TransportKind, secondary: Option<&SecondaryTunnel>) -> AvailableLinks {
-    let mut links = AvailableLinks { lan: primary == TransportKind::Lan, bluetooth: primary == TransportKind::Bluetooth };
-    if let Some(secondary) = secondary { match secondary.transport() { TransportKind::Lan => links.lan = true, TransportKind::Bluetooth => links.bluetooth = true } }
-    links
-}
-/// 选择输入承载.
-/// `switch_allowed` 为 false 表示当前正在控制对端, 此时只允许"当前承载已不可用或不再被双方策略允许"
-/// 造成的切换; 单纯由偏好变化引起的切换会拆掉正在使用的输入子流, 并且强制重新做热键确认,
-/// 因此推迟到空闲后再评估.
-pub(super) fn select(primary: TransportKind, primary_lane: Option<&GenerationLane>, secondary: Option<&SecondaryTunnel>, remote: AvailableLinks, local_policy: PathPolicy, remote_policy: PathPolicy, current: Option<TransportKind>, switch_allowed: bool) -> (RouteChoice, Option<GenerationLane>) {
-    let local = available(primary, secondary);
-    let shared = AvailableLinks { lan: local.lan && remote.lan, bluetooth: local.bluetooth && remote.bluetooth };
-    let choice = synly_core::transport::routing::choose_route(FunctionalChannel::Input, local_policy, remote_policy, shared, current);
-    // 正在控制时保持当前承载: 只要它仍可用且仍被双方策略允许, 就不因偏好变化改道.
-    let choice = if switch_allowed { choice } else {
-        match current.filter(|kind| shared.contains(*kind) && local_policy.allows(*kind) && remote_policy.allows(*kind)) {
-            Some(current) => RouteChoice::Selected(current),
-            None => choice,
-        }
-    };
-    let lane = match choice.transport() {
-        Some(kind) if kind == primary => primary_lane.cloned(),
-        Some(kind) => secondary.filter(|secondary| secondary.transport() == kind).map(|secondary| secondary.channels.input.clone()),
-        None => None,
-    };
-    (choice, lane)
-}
 pub(super) async fn task_finished(task: &mut Option<tokio::task::JoinHandle<()>>) {
     match task { Some(handle) => { let _ = handle.await; task.take(); }, None => std::future::pending().await }
 }
@@ -95,7 +69,13 @@ pub(super) async fn receive(epoch: CapabilityEpoch, generation: Uuid, message: R
     let mut tuning = context.input_options.clone(); tuning.mode = local.input_mode;
     let reset = Arc::new(AtomicBool::new(false));
     let signals = InputSessionSignals::with_reset(Some(Arc::clone(context.input_activity)), Some(Arc::clone(&reset)));
-    let task = bluetooth::spawn_input(stream, role, tuning, context.input_master_secret, signals, epoch, runtime.input_requires_manual);
+    let master_secret = context.input_master_secret;
+    let require_manual = runtime.input_requires_manual;
+    let task = tokio::spawn(async move {
+        if let Err(error) = input::run_input_session_with_gate(InputSessionContext::Multiplexed { stream }, master_secret, role, tuning, signals, require_manual).await {
+            log_input_session_end(&error, epoch);
+        }
+    });
     tasks.track(&task); runtime.input_task = Some(task); runtime.input_reset = Some(reset);
     tracing::info!(?epoch, transport = ?runtime.input_transport, route_epoch = message.epoch(), manual = runtime.input_requires_manual, "输入复用路径已完成四阶段提交");
     Ok(())
@@ -107,80 +87,57 @@ mod tests {
     use std::path::PathBuf;
     use synly_core::transport::{stream::ByteStream, routing::RouteOffer};
     fn options() -> InputRuntimeOptions {
-        InputRuntimeOptions { mode: InputMode::Send, path: synly_core::transport::routing::PathPolicy::PreferBluetooth, edge: input::ScreenEdge::Left, hotkey: input::Hotkey::DEFAULT.parse().unwrap(), reverse_mouse_wheel: false, reverse_trackpad: false, native_scroll_macos_to_windows: false, native_scroll_windows_to_macos: false, block_switch_on_press: false, filter_app_events: false, keep_awake: false, key_mapping: input::KeyMappingConfig::default(), cursor_mode: input::CursorMode::Desktop }
+        InputRuntimeOptions { mode: InputMode::Send, edge: input::ScreenEdge::Left, hotkey: input::Hotkey::DEFAULT.parse().unwrap(), reverse_mouse_wheel: false, reverse_trackpad: false, native_scroll_macos_to_windows: false, native_scroll_windows_to_macos: false, block_switch_on_press: false, filter_app_events: false, keep_awake: false, key_mapping: input::KeyMappingConfig::default(), cursor_mode: input::CursorMode::Desktop }
     }
     fn runtime(role: SessionRole) -> CapabilityTaskRuntime {
-        CapabilityTaskRuntime::new(&crate::clipboard::ClipboardRuntimeOptions { path: synly_core::transport::routing::PathPolicy::Auto, max_file_bytes: 1024, max_cache_bytes: None, cache_dir: PathBuf::from(".tmp/input-route-unused") }, role)
+        CapabilityTaskRuntime::new(&crate::clipboard::ClipboardRuntimeOptions { max_file_bytes: 1024, max_cache_bytes: None, cache_dir: PathBuf::from(".tmp/input-route-unused") }, role)
     }
     fn context<'a>(role: SessionRole, lane: &'a GenerationLane, options: &'a InputRuntimeOptions, activity: &'a Arc<AtomicBool>, tx: &'a FrameSender) -> CapabilityRefreshContext<'a> {
-        CapabilityRefreshContext { session_role: role, peer_device_id: Uuid::nil(), input_mux: Some(lane), input_transport: Some(TransportKind::Bluetooth), remote_socket_addr: None,
+        CapabilityRefreshContext { session_role: role, peer_device_id: Uuid::nil(), input_mux: Some(lane), input_transport: Some(TransportKind::Lan), remote_socket_addr: None,
             audio_master_secret: [0; 32], audio_lan: None, audio_layout: audio::AudioLayout::Stereo, input_master_secret: [1; 32], input_options: options,
             input_inbox: None, input_session_id: None, input_socket_tx: None, input_routes: None, input_activity: activity, clipboard_hub: None, tx }
     }
     #[tokio::test]
     async fn client_offer_prepares_lease_and_ready_without_starting_capture() {
-        let (a, _b) = tokio::io::duplex(4096); let (_control, channels) = synly_core::transport::bluetooth::open(ByteStream::new(a));
+        let (a, _b) = tokio::io::duplex(4096); let (lane, _guard) = synly_core::transport::generation::open(ByteStream::new(a));
         let (wire, peer) = tokio::io::duplex(4096); let (tx, _inbox, _guard) = synly_core::transport::frames::open(ByteStream::new(wire), None, TransferLimits::default());
         let caps = RuntimeCapabilities { clipboard_mode: ClipboardMode::Off, audio_mode: AudioMode::Off, input_mode: InputMode::Send };
         let state = CapabilityState::new(false, caps, RuntimeCapabilities { input_mode: InputMode::Receive, ..caps });
         let mut runtime = runtime(SessionRole::Client); let mut tasks = SessionTaskAbortGuard::default();
         let tuning = options(); let activity = Arc::new(AtomicBool::new(false)); let generation = Uuid::new_v4();
-        let message = RouteMessage::Offer(RouteOffer { channel: FunctionalChannel::Input, epoch: 1, transport: Some(TransportKind::Bluetooth) });
-        receive(state.epoch(), generation, message, &state, &mut runtime, &mut tasks, context(SessionRole::Client, &channels.input, &tuning, &activity, &tx)).await.unwrap();
+        let message = RouteMessage::Offer(RouteOffer { channel: FunctionalChannel::Input, epoch: 1, transport: Some(TransportKind::Lan) });
+        receive(state.epoch(), generation, message, &state, &mut runtime, &mut tasks, context(SessionRole::Client, &lane, &tuning, &activity, &tx)).await.unwrap();
         assert!(runtime.input_task.is_none() && runtime.pending_mux_input.is_some());
         assert!(runtime.input_route.sending_route().is_none());
         let mut reader = FrameReader::with_limits(peer, TransferLimits::default());
         assert!(matches!(reader.read_frame().await.unwrap(), Frame::Control(ControlMessage::InputPath { generation: actual, message: RouteMessage::Ready { epoch: 1, .. }, .. }) if actual == generation));
         // 旧路径的重复 offer 不能释放已经准备的新 lease 或重置人工激活标记.
         let stale_generation = Uuid::new_v4();
-        receive(state.epoch(), stale_generation, message, &state, &mut runtime, &mut tasks, context(SessionRole::Client, &channels.input, &tuning, &activity, &tx)).await.unwrap();
+        receive(state.epoch(), stale_generation, message, &state, &mut runtime, &mut tasks, context(SessionRole::Client, &lane, &tuning, &activity, &tx)).await.unwrap();
         assert_eq!(runtime.input_generation, Some(generation));
         assert!(!runtime.input_requires_manual);
-        fail(&mut runtime, &state, context(SessionRole::Client, &channels.input, &tuning, &activity, &tx), false).await.unwrap();
+        fail(&mut runtime, &state, context(SessionRole::Client, &lane, &tuning, &activity, &tx), false).await.unwrap();
         assert!(runtime.pending_mux_input.is_none() && runtime.input_requires_manual);
     }
     #[tokio::test]
     async fn host_ready_sends_commit_but_missing_committed_never_starts_input() {
-        let (a, _b) = tokio::io::duplex(4096); let (_control, channels) = synly_core::transport::bluetooth::open(ByteStream::new(a));
+        let (a, _b) = tokio::io::duplex(4096); let (lane, _guard) = synly_core::transport::generation::open(ByteStream::new(a));
         let (wire, peer) = tokio::io::duplex(4096); let (tx, _inbox, _guard) = synly_core::transport::frames::open(ByteStream::new(wire), None, TransferLimits::default());
         let caps = RuntimeCapabilities { clipboard_mode: ClipboardMode::Off, audio_mode: AudioMode::Off, input_mode: InputMode::Send };
         let state = CapabilityState::new(true, caps, RuntimeCapabilities { input_mode: InputMode::Receive, ..caps });
         let mut runtime = runtime(SessionRole::Host); let mut tasks = SessionTaskAbortGuard::default();
         let tuning = options(); let activity = Arc::new(AtomicBool::new(false)); let generation = Uuid::new_v4();
-        let epoch = runtime.input_route.begin(Some(TransportKind::Bluetooth)).unwrap(); runtime.input_route.quiesced(epoch).unwrap();
+        let epoch = runtime.input_route.begin(Some(TransportKind::Lan)).unwrap(); runtime.input_route.quiesced(epoch).unwrap();
         runtime.input_generation = Some(generation); runtime.input_epoch = Some(state.epoch());
-        runtime.pending_mux_input = Some((generation, channels.input.lease(generation).unwrap(), Instant::now() + Duration::from_secs(10)));
-        receive(state.epoch(), generation, RouteMessage::Ready { channel: FunctionalChannel::Input, epoch }, &state, &mut runtime, &mut tasks, context(SessionRole::Host, &channels.input, &tuning, &activity, &tx)).await.unwrap();
+        runtime.pending_mux_input = Some((generation, lane.lease(generation).unwrap(), Instant::now() + Duration::from_secs(10)));
+        receive(state.epoch(), generation, RouteMessage::Ready { channel: FunctionalChannel::Input, epoch }, &state, &mut runtime, &mut tasks, context(SessionRole::Host, &lane, &tuning, &activity, &tx)).await.unwrap();
         assert!(runtime.input_task.is_none() && runtime.pending_mux_input.is_some());
         assert!(runtime.input_route.sending_route().is_none());
         let mut reader = FrameReader::with_limits(peer, TransferLimits::default());
         assert!(matches!(reader.read_frame().await.unwrap(), Frame::Control(ControlMessage::InputPath { generation: actual, message: RouteMessage::Commit { .. }, .. }) if actual == generation));
-        fail(&mut runtime, &state, context(SessionRole::Host, &channels.input, &tuning, &activity, &tx), true).await.unwrap();
+        fail(&mut runtime, &state, context(SessionRole::Host, &lane, &tuning, &activity, &tx), true).await.unwrap();
         assert!(runtime.input_requires_manual && runtime.input_route.receiving_route().is_none());
-        assert_eq!(runtime.input_blocked, Some((state.epoch(), Some(TransportKind::Bluetooth))));
-    }
-    #[test]
-    fn selection_respects_policies_and_never_invents_a_secondary() {
-        use synly_core::transport::routing::{PathPolicy, PauseReason, RouteChoice};
-        let remote = AvailableLinks { lan: true, bluetooth: true };
-        assert_eq!(select(TransportKind::Lan, None, None, remote, PathPolicy::BluetoothOnly, PathPolicy::Auto, None, true).0, RouteChoice::Paused(PauseReason::TransportUnavailable));
-        assert_eq!(select(TransportKind::Lan, None, None, remote, PathPolicy::BluetoothOnly, PathPolicy::LanOnly, None, true).0, RouteChoice::Paused(PauseReason::PolicyConflict));
-        assert_eq!(select(TransportKind::Lan, None, None, remote, PathPolicy::PreferBluetooth, PathPolicy::Auto, None, true).0.transport(), Some(TransportKind::Lan));
-        assert_eq!(select(TransportKind::Bluetooth, None, None, remote, PathPolicy::LanOnly, PathPolicy::Auto, None, true).0.transport(), None);
-        assert_eq!(select(TransportKind::Bluetooth, None, None, remote, PathPolicy::Auto, PathPolicy::Auto, Some(TransportKind::Bluetooth), true).0.transport(), Some(TransportKind::Bluetooth));
-    }
-    #[test]
-    fn selection_keeps_the_current_carrier_while_control_is_active() {
-        use synly_core::transport::routing::PathPolicy;
-        let remote = AvailableLinks { lan: true, bluetooth: true };
-        // 双方都是蓝牙优先时, 选路本身会切到蓝牙.
-        assert_eq!(select(TransportKind::Lan, None, None, remote, PathPolicy::PreferBluetooth, PathPolicy::PreferBluetooth, Some(TransportKind::Lan), true).0.transport(), Some(TransportKind::Bluetooth));
-        // 正在控制对端时保持当前承载, 不因偏好变化中断正在使用的输入子流.
-        assert_eq!(select(TransportKind::Lan, None, None, remote, PathPolicy::PreferBluetooth, PathPolicy::PreferBluetooth, Some(TransportKind::Lan), false).0.transport(), Some(TransportKind::Lan));
-        // 当前承载不再被双方策略允许时必须切走, 不能因为正在控制就停在非法路径上.
-        assert_eq!(select(TransportKind::Lan, None, None, remote, PathPolicy::BluetoothOnly, PathPolicy::BluetoothOnly, Some(TransportKind::Lan), false).0.transport(), Some(TransportKind::Bluetooth));
-        // 当前承载在本机不可用时同样必须切走.
-        assert_eq!(select(TransportKind::Bluetooth, None, None, AvailableLinks { lan: false, bluetooth: true }, PathPolicy::Auto, PathPolicy::Auto, Some(TransportKind::Lan), false).0.transport(), Some(TransportKind::Bluetooth));
+        assert_eq!(runtime.input_blocked, Some((state.epoch(), Some(TransportKind::Lan))));
     }
     #[tokio::test]
     async fn completed_task_is_consumed_before_state_release() {

@@ -1,4 +1,4 @@
-//! 剪贴板只保留最新未确认载荷, 路径重试保留身份, 仅应用成功推进接收去重状态.
+//! 剪贴板只保留最新未确认载荷, 重试保留身份, 仅应用成功推进接收去重状态.
 use crate::protocol::{ClipboardPayload, ClipboardTransfer};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -25,11 +25,8 @@ impl ClipboardOutbox {
         self.latest = Some(Pending { stamp, payload }); Ok(stamp)
     }
     pub fn stamp(&self) -> Option<ClipboardStamp> { self.latest.as_ref().map(|pending| pending.stamp) }
-    pub fn payload(&self) -> Option<Arc<ClipboardPayload>> { self.latest.as_ref().map(|pending| Arc::clone(&pending.payload)) }
-    /// 新路径的包代次变化, 同一未确认载荷的 ID/消息序号不变化.
-    pub fn on_route(&self, route_epoch: u64) -> Result<Option<ClipboardTransfer>> {
-        if route_epoch == 0 { bail!("剪贴板路径代次为空"); }
-        Ok(self.latest.as_ref().map(|pending| ClipboardTransfer { stamp: pending.stamp, route_epoch, payload: Arc::clone(&pending.payload) }))
+    pub fn transfer(&self) -> Option<ClipboardTransfer> {
+        self.latest.as_ref().map(|pending| ClipboardTransfer { stamp: pending.stamp, payload: Arc::clone(&pending.payload) })
     }
     pub fn applied(&mut self, stamp: ClipboardStamp) -> bool {
         if self.stamp() != Some(stamp) { return false; }
@@ -45,7 +42,7 @@ pub enum ReceiveAction { Apply, Duplicate, InFlight, Stale, Busy }
 #[derive(Default)]
 pub struct ClipboardInbox { applied: Option<Received>, pending: Option<Received> }
 impl ClipboardInbox {
-    /// 完整载荷和路径代次已经验证后才能调用. Busy 不会取消正在应用的载荷.
+    /// 完整载荷已经验证后才能调用. Busy 不会取消正在应用的载荷.
     pub fn begin(&mut self, transfer: &ClipboardTransfer) -> Result<ReceiveAction> {
         transfer.validate()?;
         let current = Received { stamp: transfer.stamp, digest: payload_digest(&transfer.payload) };
@@ -95,26 +92,25 @@ mod tests {
     use super::*;
     fn payload(text: &str) -> ClipboardPayload { ClipboardPayload { text: Some(text.to_owned()), rich_text: None, html: None, image: None, files: Vec::new() } }
     #[test]
-    fn lost_ack_retries_same_message_on_new_route_without_reapplying() {
+    fn lost_ack_retries_same_message_without_reapplying() {
         let mut sender = ClipboardOutbox::default(); let mut receiver = ClipboardInbox::default();
-        let stamp = sender.replace(payload("latest")).unwrap(); let first = sender.on_route(1).unwrap().unwrap();
+        let stamp = sender.replace(payload("latest")).unwrap(); let first = sender.transfer().unwrap();
         assert_eq!(receiver.begin(&first).unwrap(), ReceiveAction::Apply);
         assert_eq!(receiver.begin(&first).unwrap(), ReceiveAction::InFlight);
         assert!(receiver.finish(stamp, true));
-        // 应用后的 ACK 丢失时, 换路径只再次确认, 不再次写系统剪贴板.
-        let retry = sender.on_route(2).unwrap().unwrap(); assert_eq!(first.stamp, retry.stamp); assert_ne!(first.route_epoch, retry.route_epoch);
+        let retry = sender.transfer().unwrap(); assert_eq!(first.stamp, retry.stamp);
         assert_eq!(receiver.begin(&retry).unwrap(), ReceiveAction::Duplicate);
-        assert!(sender.applied(stamp)); assert!(sender.on_route(3).unwrap().is_none());
+        assert!(sender.applied(stamp)); assert!(sender.transfer().is_none());
     }
     #[test]
     fn failure_does_not_ack_and_late_old_ack_cannot_erase_newer_payload() {
         let mut sender = ClipboardOutbox::default(); let mut receiver = ClipboardInbox::default();
-        let old = sender.replace(payload("old")).unwrap(); let transfer = sender.on_route(1).unwrap().unwrap();
+        let old = sender.replace(payload("old")).unwrap(); let transfer = sender.transfer().unwrap();
         assert_eq!(receiver.begin(&transfer).unwrap(), ReceiveAction::Apply); assert!(!receiver.finish(old, false));
         assert!(receiver.applied().is_none()); assert_eq!(receiver.begin(&transfer).unwrap(), ReceiveAction::Apply);
         let new = sender.replace(payload("new")).unwrap(); assert!(!sender.applied(old)); assert_eq!(sender.stamp(), Some(new));
         assert!(!receiver.finish(new, true)); assert!(receiver.applied().is_none());
-        assert!(receiver.finish(old, true)); let latest = sender.on_route(2).unwrap().unwrap();
+        assert!(receiver.finish(old, true)); let latest = sender.transfer().unwrap();
         assert_eq!(receiver.begin(&latest).unwrap(), ReceiveAction::Apply); assert!(receiver.finish(new, true));
         assert_eq!(receiver.begin(&transfer).unwrap(), ReceiveAction::Stale);
         assert!(sender.applied(new));
@@ -122,7 +118,7 @@ mod tests {
     #[test]
     fn conflicting_payload_identity_and_reused_ids_are_rejected() {
         let mut sender = ClipboardOutbox::default(); let mut receiver = ClipboardInbox::default();
-        let stamp = sender.replace(payload("one")).unwrap(); let mut transfer = sender.on_route(1).unwrap().unwrap();
+        let stamp = sender.replace(payload("one")).unwrap(); let mut transfer = sender.transfer().unwrap();
         assert_eq!(receiver.begin(&transfer).unwrap(), ReceiveAction::Apply); assert!(receiver.finish(stamp, true));
         transfer.payload = Arc::new(payload("changed")); assert!(receiver.begin(&transfer).is_err());
         transfer.payload = Arc::new(payload("one")); transfer.stamp.id = Uuid::new_v4(); assert!(receiver.begin(&transfer).is_err());
@@ -132,8 +128,8 @@ mod tests {
     #[test]
     fn busy_apply_keeps_prior_transaction_and_bounded_latest_payload() {
         let mut sender = ClipboardOutbox::default(); let mut receiver = ClipboardInbox::default();
-        let old = sender.replace(payload("old")).unwrap(); let old_transfer = sender.on_route(1).unwrap().unwrap(); receiver.begin(&old_transfer).unwrap();
-        let newest = sender.replace(payload("new")).unwrap(); let new_transfer = sender.on_route(1).unwrap().unwrap();
+        let old = sender.replace(payload("old")).unwrap(); let old_transfer = sender.transfer().unwrap(); receiver.begin(&old_transfer).unwrap();
+        let newest = sender.replace(payload("new")).unwrap(); let new_transfer = sender.transfer().unwrap();
         assert_eq!(receiver.begin(&new_transfer).unwrap(), ReceiveAction::Busy); assert_eq!(sender.stamp(), Some(newest));
         assert!(receiver.finish(old, true)); assert_eq!(receiver.begin(&new_transfer).unwrap(), ReceiveAction::Apply);
     }

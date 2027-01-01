@@ -1,6 +1,6 @@
 //! 复用通道内按随机代次重建子流, 旧代次数据不进入新的输入运行时.
 
-use super::{mux::FRAGMENT_BYTES, stream::ByteStream};
+use super::stream::ByteStream;
 use anyhow::{Context, Result, bail};
 use std::{io, pin::Pin, sync::{Arc, Mutex}, task::{Context as TaskContext, Poll}};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+const FRAGMENT_BYTES: usize = 1024;
 const WINDOW: usize = 16;
 const DATA: u8 = 0;
 const END: u8 = 1;

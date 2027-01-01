@@ -45,7 +45,6 @@ const APPLY_BACKOFF: Duration = Duration::from_millis(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardRuntimeOptions {
-    pub path: synly_core::transport::routing::PathPolicy,
     pub max_file_bytes: u64,
     pub max_cache_bytes: Option<u64>,
     pub cache_dir: PathBuf,
@@ -127,9 +126,7 @@ impl ClipboardSync {
             return Ok(());
         };
 
-        if self.note_local_payload(&payload)? {
-            let _ = tx.send(payload);
-        }
+        let _ = tx.send(payload);
         Ok(())
     }
 
@@ -233,8 +230,7 @@ impl Drop for ClipboardWatcherHandle {
 impl ClipboardSyncState {
     fn note_local_payload(&mut self, payload: &ClipboardPayload) -> bool {
         let signature = payload_signature(payload);
-        if self.suppress_next_signature.as_ref() == Some(&signature) {
-            self.suppress_next_signature = None;
+        if self.suppress_next_signature.take().as_ref() == Some(&signature) {
             self.last_sent_signature = Some(signature);
             return false;
         }
@@ -280,8 +276,7 @@ impl ClipboardHandler for LocalClipboardHandler {
             return;
         };
 
-        // 去重统一由剪贴板中枢处理, 这里只负责捕获与上报,
-        // 避免 watcher 与中枢先后两次更新 last_sent 导致广播永远被抑制.
+        // 这里只负责捕获与上报. host 中枢或客户端发送循环统一去重.
         let _ = self.tx.send(payload);
     }
 }
@@ -989,14 +984,12 @@ mod tests {
     #[test]
     fn runtime_limits_update_without_rebuilding_clipboard_sync() {
         let initial = ClipboardRuntimeOptions {
-            path: synly_core::transport::routing::PathPolicy::Auto,
             max_file_bytes: 10,
             max_cache_bytes: Some(20),
             cache_dir: std::path::PathBuf::from("cache-a"),
         };
         let sync = ClipboardSync::new(&initial);
         let updated = ClipboardRuntimeOptions {
-            path: synly_core::transport::routing::PathPolicy::Auto,
             max_file_bytes: 30,
             max_cache_bytes: None,
             cache_dir: std::path::PathBuf::from("cache-b"),
@@ -1015,6 +1008,15 @@ mod tests {
 
         assert!(!state.note_local_payload(&payload));
         assert!(!state.note_local_payload(&payload));
+    }
+
+    #[test]
+    fn a_new_local_copy_invalidates_suppression_of_the_prior_remote_payload() {
+        let mut state = ClipboardSyncState::default();
+        let first = text_payload("first");
+        state.note_remote_payload(payload_signature(&first), true);
+        assert!(state.note_local_payload(&text_payload("second")));
+        assert!(state.note_local_payload(&first));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::schema::GuiState;
 use anyhow::{Context, Result, bail};
 
-pub(super) const MAIN_CONFIG_VERSION: u32 = 9;
+pub(super) const MAIN_CONFIG_VERSION: u32 = 10;
 pub(super) const GUI_STATE_VERSION: u32 = 1;
 pub(super) const IDENTITY_VERSION: u32 = 1;
 pub(super) const TRUSTED_DEVICES_VERSION: u32 = 1;
@@ -54,26 +54,7 @@ pub(super) fn migrate_main_config(raw: &str) -> Result<MainMigration> {
                 set_version(&mut document, version, "config.toml")?;
                 migrated = true;
             }
-            5 => {
-                let table = document.as_table_mut().context("config.toml must be a table")?;
-                let runtime = table.entry("runtime".to_owned()).or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut().context("config.toml runtime must be a table")?;
-                runtime.insert("bluetooth_enabled".to_owned(), toml::Value::Boolean(false));
-                version = 6;
-                set_version(&mut document, version, "config.toml")?;
-                migrated = true;
-            }
-            6 => {
-                let table = document.as_table_mut().context("config.toml must be a table")?;
-                let input = table.entry("input".to_owned()).or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut().context("config.toml input must be a table")?;
-                input.entry("path".to_owned()).or_insert_with(|| toml::Value::String("prefer_bluetooth".to_owned()));
-                version = 7;
-                set_version(&mut document, version, "config.toml")?;
-                migrated = true;
-            }
-            7 => {
-                let table = document.as_table_mut().context("config.toml must be a table")?;
-                let clipboard = table.entry("clipboard".to_owned()).or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut().context("config.toml clipboard must be a table")?;
-                clipboard.entry("path".to_owned()).or_insert_with(|| toml::Value::String("auto".to_owned()));
+            5..=7 => {
                 version = 8;
                 set_version(&mut document, version, "config.toml")?;
                 migrated = true;
@@ -83,6 +64,26 @@ pub(super) fn migrate_main_config(raw: &str) -> Result<MainMigration> {
                 let input = table.entry("input".to_owned()).or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut().context("config.toml input must be a table")?;
                 input.entry("keep_awake".to_owned()).or_insert(toml::Value::Boolean(true));
                 version = 9;
+                set_version(&mut document, version, "config.toml")?;
+                migrated = true;
+            }
+            9 => {
+                let table = document.as_table_mut().context("config.toml must be a table")?;
+                if let Some(runtime) = table.get_mut("runtime").and_then(toml::Value::as_table_mut) {
+                    runtime.remove("bluetooth_enabled");
+                    if runtime.get("peer_query").and_then(toml::Value::as_str).is_some_and(|q| q.trim().starts_with("bluetooth:")) {
+                        runtime.insert("peer_query".into(), toml::Value::String(String::new()));
+                        if runtime.get("connection").and_then(toml::Value::as_str) == Some("join") {
+                            runtime.remove("connection");
+                        }
+                    }
+                }
+                for section in ["input", "clipboard"] {
+                    if let Some(fields) = table.get_mut(section).and_then(toml::Value::as_table_mut) {
+                        fields.remove("path");
+                    }
+                }
+                version = 10;
                 set_version(&mut document, version, "config.toml")?;
                 migrated = true;
             }
@@ -449,8 +450,7 @@ cache_dir = "/example/clipboard-cache"
         assert!(migration.migrated);
         assert_eq!(migration.document["version"].as_integer(), Some(i64::from(MAIN_CONFIG_VERSION)));
         let runtime = migration.document["runtime"].as_table().unwrap();
-        assert_eq!(runtime.len(), 4);
-        assert_eq!(runtime["bluetooth_enabled"].as_bool(), Some(false));
+        assert_eq!(runtime.len(), 3);
         assert_eq!(runtime["role"].as_str(), Some("host"));
         assert_eq!(runtime["clipboard_mode"].as_str(), Some("both"));
         assert_eq!(runtime["audio_mode"].as_str(), Some("off"));
@@ -462,6 +462,33 @@ cache_dir = "/example/clipboard-cache"
             migration.document["clipboard"]["cache_dir"].as_str(),
             Some("/example/clipboard-cache")
         );
+    }
+
+    #[test]
+    fn lan_migration_preserves_targets_limits_and_input_settings() {
+        for target in ["192.168.1.10:1234", "bluetooth:11:22:33:44:55:66"] {
+            let old = format!(r#"version = 9
+[runtime]
+connection = "join"
+peer_query = "{target}"
+bluetooth_enabled = true
+[input]
+path = "prefer_bluetooth"
+keep_awake = false
+[clipboard]
+path = "auto"
+max_file_bytes = 1024
+"#);
+            let next = migrate_main_config(&old).unwrap().document;
+            assert!(next["runtime"].get("bluetooth_enabled").is_none());
+            assert!(next["input"].get("path").is_none());
+            assert!(next["clipboard"].get("path").is_none());
+            assert_eq!(next["input"]["keep_awake"].as_bool(), Some(false));
+            assert_eq!(next["clipboard"]["max_file_bytes"].as_integer(), Some(1024));
+            let lan = !target.starts_with("bluetooth:");
+            assert_eq!(next["runtime"]["peer_query"].as_str(), Some(if lan { target } else { "" }));
+            assert_eq!(next["runtime"].get("connection").is_some(), lan);
+        }
     }
 
     #[test]

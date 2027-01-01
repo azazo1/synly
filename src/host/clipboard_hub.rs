@@ -50,7 +50,7 @@ enum HubEvent {
     },
     Subscribe {
         device_id: Uuid,
-        tx: mpsc::Sender<ClipboardPayload>,
+        tx: mpsc::Sender<Arc<ClipboardPayload>>,
     },
     Unsubscribe {
         device_id: Uuid,
@@ -121,7 +121,7 @@ impl ClipboardSink for SyncSink {
 }
 
 struct Subscriber {
-    tx: mpsc::Sender<ClipboardPayload>,
+    tx: mpsc::Sender<Arc<ClipboardPayload>>,
     receive_enabled: bool,
     snapshot_sent: bool,
 }
@@ -140,6 +140,7 @@ struct HubTask {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SourceKey {
+    #[cfg(test)]
     Local,
     Remote(Uuid),
 }
@@ -157,6 +158,7 @@ struct HubPolicy {
 }
 
 impl HubPolicy {
+    #[cfg(test)]
     fn accept(
         &mut self,
         source: SourceKey,
@@ -168,13 +170,11 @@ impl HubPolicy {
 
     fn accept_with_dedupe(&mut self, source: SourceKey, payload: &ClipboardPayload, now: Instant, dedupe: bool) -> Result<(), DropReason> {
         self.prune_signatures(now);
-        let signature = payload_signature(payload);
-        if dedupe && self
-            .seen_signatures
-            .iter()
-            .any(|(seen, _)| seen == &signature)
-        {
-            return Err(DropReason::Duplicate);
+        if dedupe {
+            let signature = payload_signature(payload);
+            if self.seen_signatures.iter().any(|(seen, _)| seen == &signature) {
+                return Err(DropReason::Duplicate);
+            }
         }
         let events = self.per_source.entry(source).or_default();
         while let Some(at) = events.front() {
@@ -243,7 +243,7 @@ impl ClipboardHub {
 }
 
 impl ClipboardHubHandle {
-    pub fn subscribe(&self, device_id: Uuid) -> mpsc::Receiver<ClipboardPayload> {
+    pub fn subscribe(&self, device_id: Uuid) -> mpsc::Receiver<Arc<ClipboardPayload>> {
         let (tx, rx) = mpsc::channel(SESSION_OUTBOUND_CAPACITY);
         self.send(HubEvent::Subscribe { device_id, tx });
         rx
@@ -257,6 +257,7 @@ impl ClipboardHubHandle {
         self.send(HubEvent::Unsubscribe { device_id });
     }
 
+    #[cfg(test)]
     pub fn ingest(&self, source: Uuid, payload: ClipboardPayload) {
         self.send(HubEvent::Ingest { source, payload, receipt: None });
     }
@@ -302,9 +303,9 @@ impl HubTask {
                 }
             };
             let Some(event) = event else { break };
-            // 订阅/模式/取消不应被数据载荷合并覆盖, 也不应等待应用速率窗口.
-            if !matches!(event, HubEvent::Ingest { .. } | HubEvent::Local { .. }) {
-                self.process(event).await;
+            // 本机复制立即抢占, 不等待远端写入系统剪贴板的节流窗口.
+            if !matches!(event, HubEvent::Ingest { .. }) {
+                self.next_allowed = self.process(event).await;
                 continue;
             }
             if self.pending.is_some() {
@@ -405,21 +406,12 @@ impl HubTask {
                 if let Some(receipt) = receipt { let _ = receipt.send(outcome); }
             }
             HubEvent::Local { payload } => {
-                let now = Instant::now();
-                match self.policy.accept(SourceKey::Local, &payload, now) {
-                    Err(DropReason::Duplicate) => {
-                        tracing::debug!("本机剪贴板载荷与近期内容重复, 已丢弃");
+                // 只去除连续重复和本机应用的回音. A -> B -> A 必须能再次发送 A.
+                if self.sink.note_local(&payload) {
+                    if let Some(old) = self.pending.take() {
+                        reject_receipt(old, ClipboardApplyOutcome::Superseded);
                     }
-                    Err(DropReason::RateLimited) => {
-                        tracing::warn!("本机剪贴板更新过于频繁, 已丢弃载荷");
-                    }
-                    Ok(()) => {
-                        if self.sink.note_local(&payload) {
-                            self.policy.record(SourceKey::Local, &payload, now);
-                            self.broadcast(payload, None);
-                            return now + MIN_APPLY_INTERVAL;
-                        }
-                    }
+                    self.broadcast(payload, None);
                 }
             }
         }
@@ -427,6 +419,7 @@ impl HubTask {
     }
 
     fn broadcast(&mut self, payload: ClipboardPayload, exclude: Option<Uuid>) {
+        let payload = Arc::new(payload);
         let mut closed = Vec::new();
         for (device_id, subscriber) in &self.subscribers {
             if Some(*device_id) == exclude || !subscriber.receive_enabled {
@@ -449,7 +442,7 @@ impl HubTask {
         let Some(subscriber) = self.subscribers.get(&device_id) else {
             return;
         };
-        if let Err(error) = subscriber.tx.try_send(payload) {
+        if let Err(error) = subscriber.tx.try_send(Arc::new(payload)) {
             tracing::warn!(%device_id, error = %error, "剪贴板快照发送失败");
         }
     }
@@ -553,11 +546,12 @@ mod tests {
         (handle, task)
     }
 
-    async fn recv_payload(rx: &mut mpsc::Receiver<ClipboardPayload>) -> Option<ClipboardPayload> {
+    async fn recv_payload(rx: &mut mpsc::Receiver<Arc<ClipboardPayload>>) -> Option<ClipboardPayload> {
         tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .ok()
             .flatten()
+            .map(|value| (*value).clone())
     }
 
     #[tokio::test]

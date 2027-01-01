@@ -23,16 +23,13 @@ impl FrameSender {
         self.reliable = None;
         let (sender, guard) = super::clipboard_sender::start(self.clone()); self.reliable = Some(sender); (self, guard)
     }
-    pub fn routed_clipboard(mut self) -> (Self, super::clipboard_sender::ClipboardSenderGuard) {
-        let (sender, guard) = super::clipboard_sender::start_paused(); self.reliable = Some(sender); (self, guard)
-    }
-    pub async fn switch_clipboard_route(&self, sender: Option<FrameSender>, epoch: u64) -> Result<()> {
-        self.reliable.as_ref().ok_or_else(|| anyhow::anyhow!("未初始化可靠剪贴板发送器"))?.route(sender, epoch).await
+    pub fn publish_shared(&self, payload: std::sync::Arc<crate::protocol::ClipboardPayload>) -> Result<()> {
+        self.reliable.as_ref().ok_or_else(|| anyhow::anyhow!("未启动剪贴板发送器"))?.publish_shared(payload)
     }
     pub fn clipboard_receipt(&self, stamp: super::clipboard::ClipboardStamp, success: bool) { if let Some(sender) = &self.reliable { sender.receipt(stamp, success); } }
     pub fn set_clipboard_enabled(&self, enabled: bool) { if let Some(sender) = &self.reliable { sender.set_enabled(enabled); } }
     /// 等待本 lane 的 write_frame/flush 完成, 不把入队当作发送完成.
-    /// 不代表对端应用已经接收或应用, 跨功能路径的提交仍必须等待应用级确认.
+    /// 剪贴板发送者被替换时丢弃回执接收端, 写入器在下一个块边界中止旧传输.
     pub async fn send_and_flush(&self, frame: Frame) -> Result<()> {
         let (tx, rx) = oneshot::channel(); self.enqueue(frame, Some(tx)).await?;
         rx.await.map_err(|_| anyhow::anyhow!("业务帧写入在完成确认前已取消"))?
@@ -41,8 +38,12 @@ impl FrameSender {
 pub struct FrameInbox { control: mpsc::Receiver<Result<Frame>>, clipboard: Option<mpsc::Receiver<Result<Frame>>> }
 impl FrameInbox {
     pub async fn recv(&mut self) -> Option<Result<Frame>> {
+        self.recv_ready(true).await
+    }
+    /// 上一条正在应用时仍处理控制帧, 不因短暂忙碌拒绝下一条并触发长退避.
+    pub async fn recv_ready(&mut self, clipboard_ready: bool) -> Option<Result<Frame>> {
         let Some(clipboard) = &mut self.clipboard else { return self.control.recv().await };
-        tokio::select! { biased; frame = self.control.recv() => frame, frame = clipboard.recv() => frame }
+        tokio::select! { biased; frame = self.control.recv() => frame, frame = clipboard.recv(), if clipboard_ready => frame }
     }
 }
 /// 持有所有任务, 错误和取消时不会留下独立读写任务.
@@ -53,7 +54,7 @@ impl Drop for FrameIoGuard {
 struct WriterWaitGuard(Vec<tokio::task::AbortHandle>);
 impl Drop for WriterWaitGuard { fn drop(&mut self) { for task in &self.0 { task.abort(); } } }
 impl FrameIoGuard {
-    /// 优雅退出只有限等待控制消息冲刷, 不等待蓝牙大文件无限排空.
+    /// 退出时只有限等待控制消息冲刷.
     pub async fn finish(mut self) -> Result<()> {
         for task in &self.readers { task.abort(); }
         let writers = std::mem::take(&mut self.writers);
@@ -68,11 +69,6 @@ impl FrameIoGuard {
 
 pub fn open(control: ByteStream, clipboard: Option<ByteStream>, limits: TransferLimits) -> (FrameSender, FrameInbox, FrameIoGuard) { open_inner(control, clipboard, limits, false) }
 pub fn open_control(control: ByteStream, limits: TransferLimits) -> (FrameSender, FrameInbox, FrameIoGuard) { open_inner(control, None, limits, true) }
-pub fn open_clipboard(stream: ByteStream, limits: TransferLimits) -> (FrameSender, FrameInbox, FrameIoGuard) {
-    let (reader, writer) = tokio::io::split(stream); let (tx, outgoing) = mpsc::channel(2); let (incoming, rx) = mpsc::channel(2);
-    let read_task = spawn_reader(reader, incoming.clone(), limits, Some(true)); let write_task = spawn_writer(writer, outgoing, incoming, limits);
-    (FrameSender { control: tx.clone(), clipboard: Some(tx), reliable: None }, FrameInbox { control: rx, clipboard: None }, FrameIoGuard { readers: vec![read_task], writers: vec![write_task] })
-}
 fn open_inner(control: ByteStream, clipboard: Option<ByteStream>, limits: TransferLimits, control_only: bool) -> (FrameSender, FrameInbox, FrameIoGuard) {
     let mut readers = Vec::new();
     let mut writers = Vec::new();
@@ -108,7 +104,9 @@ fn spawn_writer(writer: impl AsyncWrite + Unpin + Send + 'static, mut outgoing: 
     tokio::spawn(async move {
         let mut writer = FrameWriter::with_limits(writer, limits);
         while let Some(QueuedFrame { frame, receipt }) = outgoing.recv().await {
-            if let Err(error) = writer.write_frame(frame).await {
+            // 只在完整记录之间抢占, 绝不取消已经开始的 write_all.
+            let cancelled = || receipt.as_ref().is_some_and(oneshot::Sender::is_closed);
+            if let Err(error) = writer.write_interruptible(frame, cancelled).await {
                 // 必须先完成写入回执, 不在有界错误 inbox 上阻塞等待回执的调用方.
                 if let Some(receipt) = receipt { let _ = receipt.send(Err(anyhow::anyhow!("业务帧写入失败: {error:#}"))); }
                 if let Some(message) = frame_size_limit_message(&error) { tracing::warn!(%message, "跳过超过限制的业务帧"); continue; }
@@ -161,18 +159,20 @@ mod tests {
     #[tokio::test]
     async fn stalled_bulk_writer_does_not_block_control_or_input() {
         let (a, b) = tokio::io::duplex(2048);
-        let (a, mut a_channels) = super::super::bluetooth::open(ByteStream::new(a));
-        let (b, mut b_channels) = super::super::bluetooth::open(ByteStream::new(b));
+        let (a, _a_mux) = super::super::mux::open(ByteStream::new(a));
+        let (b, _b_mux) = super::super::mux::open(ByteStream::new(b));
         let limits = TransferLimits::default();
-        let (sender, _inbox, _io) = open(a, a_channels.clipboard.take(), limits);
+        let (sender, _inbox, _io) = open(a.control, Some(a.clipboard), limits);
         let (sender, _delivery) = sender.reliable_clipboard();
         sender.send(Frame::Clipboard(clipboard(512 * 1024))).await.unwrap();
         sender.send(Frame::Control(ControlMessage::CapabilitiesAck { generation: 17 })).await.unwrap();
         let id = uuid::Uuid::new_v4();
-        let mut a_input = a_channels.input.lease(id).unwrap();
-        let mut b_input = b_channels.input.lease(id).unwrap();
+        let (a_lane, _ag) = super::super::generation::open(a.input);
+        let (b_lane, _bg) = super::super::generation::open(b.input);
+        let mut a_input = a_lane.lease(id).unwrap();
+        let mut b_input = b_lane.lease(id).unwrap();
         a_input.write_all(&[1, 2, 3]).await.unwrap();
-        let mut reader = FrameReader::with_limits(b, limits);
+        let mut reader = FrameReader::with_limits(b.control, limits);
         let (frame, input) = tokio::time::timeout(Duration::from_secs(1), async {
             let frame = reader.read_frame_on_lane(false).await.unwrap();
             let mut data = [0; 3]; b_input.read_exact(&mut data).await.unwrap();
@@ -181,7 +181,7 @@ mod tests {
         assert!(matches!(frame, Frame::Control(ControlMessage::CapabilitiesAck { generation: 17 })));
         assert_eq!(input, [1, 2, 3]);
         // 原始剪贴板 lane 之前一直没有读取, 优先消息已到达后再恢复完整文件读取.
-        let mut bulk = FrameReader::with_limits(b_channels.clipboard.take().unwrap(), limits);
+        let mut bulk = FrameReader::with_limits(b.clipboard, limits);
         let payload = tokio::time::timeout(Duration::from_secs(3), bulk.read_frame_on_lane(true)).await.unwrap().unwrap();
         let Frame::ClipboardTransfer(transfer) = payload else { panic!("应保留可靠传输身份") }; assert_eq!(*transfer.payload, clipboard(512 * 1024));
         sender.clipboard_receipt(transfer.stamp, true);

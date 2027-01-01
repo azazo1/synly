@@ -1,14 +1,12 @@
-//! 音频只使用实际已绑定的 LAN 地址, 蓝牙主控制不改变 UDP 的安全域.
+//! 只使用已认证 LAN 会话的对端地址和会话标识.
 use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LanAudioPath { pub(super) binding_id: Uuid, pub(super) peer: SocketAddr }
 impl LanAudioPath {
     pub(super) fn accepts(self, binding_id: Uuid, port: u16, channel_id: [u8; 32]) -> bool { self.binding_id == binding_id && !binding_id.is_nil() && port != 0 && channel_id != [0; 32] }
 }
-pub(super) fn select(primary: TransportKind, primary_peer: Option<SocketAddr>, session_id: Uuid, secondary: Option<&synly_core::transport::logical::SecondaryTunnel>, remote: synly_core::transport::routing::AvailableLinks) -> Option<LanAudioPath> {
-    if !remote.lan { return None; }
-    let (binding_id, peer) = if primary == TransportKind::Lan { (session_id, primary_peer?) }
-        else { let secondary = secondary.filter(|secondary| secondary.transport() == TransportKind::Lan)?; (secondary.binding_id(), secondary.lan_peer()?) };
+pub(super) fn select(peer: Option<SocketAddr>, binding_id: Uuid) -> Option<LanAudioPath> {
+    let peer = peer?;
     if binding_id.is_nil() || peer.port() == 0 || peer.ip().is_unspecified() || peer.ip().is_multicast() { return None; }
     Some(LanAudioPath { binding_id, peer })
 }
@@ -71,38 +69,22 @@ pub(super) async fn fail(runtime: &mut CapabilityTaskRuntime) -> Option<ControlM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use synly_core::transport::routing::AvailableLinks;
-    fn peer(name: &str) -> DeviceIdentity {
-        let device = synly_core::identity::generate_device_config(name.to_owned()).unwrap();
-        DeviceIdentity { device_id: device.device_id, device_name: name.to_owned(), instance_name: None, identity_public_key: device.identity_public_key().unwrap().to_owned(), tls_root_certificate: synly_core::crypto::device_tls_root_certificate(&device).unwrap() }
-    }
-    #[tokio::test]
-    async fn bluetooth_primary_audio_requires_delivered_lan_metadata_and_peer_availability() {
-        let a = peer("a"); let b = peer("b"); let id = Uuid::new_v4(); let links = AvailableLinks { lan: true, bluetooth: true };
-        let client = LogicalSession::new(id, a.clone(), b.clone(), TransportKind::Bluetooth, [4; 32]).unwrap();
-        let host = LogicalSession::new(id, b.clone(), a.clone(), TransportKind::Bluetooth, [4; 32]).unwrap();
-        let _owner_a = client.owner().unwrap(); let _owner_b = host.owner().unwrap();
-        assert!(select(TransportKind::Bluetooth, None, id, None, links).is_none());
-        let (x, y) = tokio::io::duplex(4096);
-        let (x, y) = tokio::join!(client.connect(ByteStream::new(x), &b, TransportKind::Lan, [7; 32]), host.accept(ByteStream::new(y), &a, TransportKind::Lan, [7; 32]));
-        let (x, y) = (x.unwrap(), y.unwrap()); assert_eq!(x.binding_id(), y.binding_id()); let binding_id = x.binding_id();
-        let mut tunnel = x.multiplex(); assert!(select(TransportKind::Bluetooth, None, id, Some(&tunnel), links).is_none());
-        drop(tunnel); drop(y);
-        let (x, y) = tokio::io::duplex(4096);
-        let (x, y) = tokio::join!(client.connect(ByteStream::new(x), &b, TransportKind::Lan, [8; 32]), host.accept(ByteStream::new(y), &a, TransportKind::Lan, [8; 32]));
-        let y = y.unwrap(); assert_ne!(binding_id, y.binding_id());
-        tunnel = x.unwrap().with_lan_peer("127.0.0.1:5050".parse().unwrap()).unwrap().multiplex();
-        let path = select(TransportKind::Bluetooth, None, id, Some(&tunnel), links).unwrap(); assert_eq!(path.binding_id, y.binding_id());
-        assert!(path.accepts(path.binding_id, 48000, [8; 32])); assert!(!path.accepts(binding_id, 48000, [8; 32])); assert!(!path.accepts(path.binding_id, 0, [8; 32]));
-        assert!(select(TransportKind::Bluetooth, None, id, Some(&tunnel), AvailableLinks { lan: false, bluetooth: true }).is_none());
-        drop(tunnel); drop(y); assert!(client.is_open() && host.is_open()); assert!(!client.has(TransportKind::Lan));
+    #[test]
+    fn audio_requires_current_session_and_valid_peer() {
+        let id = Uuid::new_v4();
+        assert!(select(None, id).is_none());
+        assert!(select(Some("0.0.0.0:5000".parse().unwrap()), id).is_none());
+        let path = select(Some("127.0.0.1:5000".parse().unwrap()), id).unwrap();
+        assert!(path.accepts(id, 48000, [8; 32]));
+        assert!(!path.accepts(Uuid::new_v4(), 48000, [8; 32]));
+        assert!(!path.accepts(id, 0, [8; 32]));
     }
     #[tokio::test]
     async fn audio_loss_and_failure_do_not_restart_without_new_path_or_capability() {
         let caps = RuntimeCapabilities { clipboard_mode: ClipboardMode::Off, audio_mode: AudioMode::Send, input_mode: InputMode::Off };
         let state = CapabilityState::new(true, caps, RuntimeCapabilities { audio_mode: AudioMode::Receive, ..caps });
-        let mut runtime = CapabilityTaskRuntime::new(&crate::clipboard::ClipboardRuntimeOptions { path: synly_core::transport::routing::PathPolicy::Auto, max_file_bytes: 1024, max_cache_bytes: None, cache_dir: ".tmp/audio-path-unused".into() }, SessionRole::Host);
-        let tuning = InputRuntimeOptions { mode: InputMode::Off, path: synly_core::transport::routing::PathPolicy::Auto, edge: input::ScreenEdge::Left, hotkey: input::Hotkey::DEFAULT.parse().unwrap(), reverse_mouse_wheel: false, reverse_trackpad: false, native_scroll_macos_to_windows: false, native_scroll_windows_to_macos: false, block_switch_on_press: false, filter_app_events: false, keep_awake: false, key_mapping: input::KeyMappingConfig::default(), cursor_mode: input::CursorMode::Desktop };
+        let mut runtime = CapabilityTaskRuntime::new(&crate::clipboard::ClipboardRuntimeOptions { max_file_bytes: 1024, max_cache_bytes: None, cache_dir: ".tmp/audio-path-unused".into() }, SessionRole::Host);
+        let tuning = InputRuntimeOptions { mode: InputMode::Off, edge: input::ScreenEdge::Left, hotkey: input::Hotkey::DEFAULT.parse().unwrap(), reverse_mouse_wheel: false, reverse_trackpad: false, native_scroll_macos_to_windows: false, native_scroll_windows_to_macos: false, block_switch_on_press: false, filter_app_events: false, keep_awake: false, key_mapping: input::KeyMappingConfig::default(), cursor_mode: input::CursorMode::Desktop };
         let activity = Arc::new(AtomicBool::new(false)); let (wire, _peer) = tokio::io::duplex(4096);
         let (tx, _inbox, _guard) = synly_core::transport::frames::open_control(ByteStream::new(wire), TransferLimits::default());
         let mut context = CapabilityRefreshContext { session_role: SessionRole::Host, peer_device_id: Uuid::nil(), input_mux: None, input_transport: None, remote_socket_addr: None,

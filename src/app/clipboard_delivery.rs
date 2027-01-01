@@ -10,9 +10,9 @@ type ApplyFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 #[derive(Default)]
 pub(super) struct Delivery { inbox: ClipboardInbox, pending: Option<(ClipboardStamp, ApplyFuture)> }
 impl Delivery {
+    pub(super) fn ready(&self) -> bool { self.pending.is_none() }
     pub(super) fn begin(&mut self, transfer: ClipboardTransfer, can_receive: bool, sync: &ClipboardSync, hub: Option<&ClipboardHubHandle>, peer: Uuid) -> Result<Option<ControlMessage>> {
         transfer.validate()?;
-        // 调用方的 ClipboardRoute 已检查实际提交路径与代次.
         let stamp = transfer.stamp;
         if !can_receive { return Ok(Some(ControlMessage::ClipboardRejected { stamp })); }
         match self.inbox.begin(&transfer)? {
@@ -46,7 +46,7 @@ mod tests {
     async fn acknowledgement_waits_for_actual_application_and_failure_remains_retryable() {
         for success in [false, true] {
             let stamp = ClipboardStamp { id: Uuid::new_v4(), sequence: 1 };
-            let transfer = ClipboardTransfer { stamp, route_epoch: 1, payload: Arc::new(ClipboardPayload { text: Some("正文".to_owned()), rich_text: None, html: None, image: None, files: vec![] }) };
+            let transfer = ClipboardTransfer { stamp, payload: Arc::new(ClipboardPayload { text: Some("正文".to_owned()), rich_text: None, html: None, image: None, files: vec![] }) };
             let mut delivery = Delivery::default(); assert_eq!(delivery.inbox.begin(&transfer).unwrap(), ReceiveAction::Apply);
             let (tx, rx) = tokio::sync::oneshot::channel(); delivery.pending = Some((stamp, Box::pin(async move { rx.await.unwrap_or(false) })));
             let mut receipt = Box::pin(delivery.receipt());
