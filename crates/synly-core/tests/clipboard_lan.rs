@@ -137,7 +137,7 @@ async fn accept(
     listener: &TcpListener,
     routes: &Routes,
     host: &mut ClipboardLink,
-) -> tokio_rustls::TlsStream<TcpStream> {
+) -> tokio_rustls::TlsStream<ByteStream> {
     let (mut socket, _) = listener.accept().await.unwrap();
     let id = read_preamble(&mut socket).await.unwrap();
     assert!(routes.dispatch(id, socket));

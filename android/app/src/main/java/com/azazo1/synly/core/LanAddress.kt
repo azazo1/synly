@@ -4,9 +4,14 @@ data class SynlyTarget(
     val addresses: List<String>,
     val port: Int,
     val peerDeviceId: String? = null,
+    val relay: RelayTarget? = null,
 )
 
-// 核心仅接收 IPv4, 在保存目标并启动服务前完成校验.
+data class RelayTarget(val serverUrl: String, val group: String, val bearerToken: String) {
+    override fun toString() = "RelayTarget(group=$group)"
+}
+
+// 局域网直连仅接收 IPv4, 在保存目标并启动服务前完成校验.
 internal fun parseLanAddress(input: String): SynlyTarget? {
     val endpoint = input.trim().split(':')
     if (endpoint.size != 2) return null

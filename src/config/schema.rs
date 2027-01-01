@@ -16,8 +16,18 @@ pub use synly_core::device::{
 const CLIPBOARD_CACHE_DIR_NAME: &str = "clipboard-cache";
 const DEFAULT_CLIPBOARD_MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 
+/// 关闭中转时保留地址和凭据, 下次启用时不必重新填写.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaySettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub endpoint: synly_core::relay::RelayConfig,
+}
+
 #[derive(Clone, Debug)]
 pub struct SynlyConfig {
+    pub relay: Option<RelaySettings>,
     pub device: DeviceConfig,
     pub clipboard: ClipboardConfig,
     pub transfer: TransferConfig,
@@ -218,6 +228,10 @@ impl Default for RuntimeConfig {
 }
 
 impl SynlyConfig {
+    pub fn active_relay(&self) -> Option<&synly_core::relay::RelayConfig> {
+        self.relay.as_ref().filter(|relay| relay.enabled).map(|relay| &relay.endpoint)
+    }
+
     pub fn load_or_create() -> Result<Self> {
         super::store::load_or_create()
     }

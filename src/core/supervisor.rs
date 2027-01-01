@@ -208,8 +208,11 @@ impl AppSupervisor {
                     self.publish();
                     return false;
                 }
-                let discovery_changed = settings.discovery != self.snapshot.settings.discovery;
+                let relay_changed = self.config.active_relay() != candidate.active_relay();
+                let discovery_changed = settings.discovery != self.snapshot.settings.discovery
+                    || self.config.active_relay().is_some() != candidate.active_relay().is_some();
                 let infrastructure_changed = settings.transfer != self.snapshot.settings.transfer
+                    || relay_changed
                     || session_pin != self.session_pin;
                 let reconnect = self.session.is_some()
                     && (requires_reconnect(&self.snapshot.desired, &runtime)
@@ -227,7 +230,16 @@ impl AppSupervisor {
                     self.snapshot.lifecycle = AppLifecycle::Reconfiguring;
                     self.publish();
                     self.stop_session().await;
-                    self.start_session().await;
+                    // 从中转切回直连时, 还没有目标就等待用户选设备.
+                    if relay_changed && self.config.active_relay().is_none()
+                        && runtime.connection == Some(ConnectionPreference::Join)
+                        && runtime.peer_query.trim().is_empty()
+                    {
+                        self.snapshot.pending = None;
+                        self.publish();
+                    } else {
+                        self.start_session().await;
+                    }
                 } else {
                     let capability_change = self.session.is_some()
                         && capability_fields_changed(
@@ -271,7 +283,9 @@ impl AppSupervisor {
             }
             AppCommand::ConnectPeer(peer) => {
                 self.snapshot.desired.connection = Some(ConnectionPreference::Join);
-                self.snapshot.desired.peer_query = peer;
+                if self.config.active_relay().is_none() {
+                    self.snapshot.desired.peer_query = peer;
+                }
                 self.config.runtime = self.snapshot.desired.clone();
                 self.save_settings();
                 self.restart_session().await;
@@ -632,11 +646,7 @@ impl AppSupervisor {
                         applied.audio_mode = local.audio_mode;
                         applied.input.mode = local.input_mode;
                     }
-                    if acknowledged
-                        && local.clipboard_mode == self.snapshot.desired.clipboard_mode
-                        && local.audio_mode == self.snapshot.desired.audio_mode
-                        && local.input_mode == self.snapshot.desired.input.mode
-                    {
+                    if acknowledged && local == self.current_capabilities() {
                         self.snapshot.pending = audio_layout_pending(
                             self.snapshot.applied.as_ref(),
                             &self.snapshot.desired,
@@ -882,10 +892,15 @@ impl AppSupervisor {
     }
 
     fn current_capabilities(&self) -> RuntimeCapabilities {
-        RuntimeCapabilities {
+        let capabilities = RuntimeCapabilities {
             clipboard_mode: self.snapshot.desired.clipboard_mode,
             audio_mode: self.snapshot.desired.audio_mode,
             input_mode: self.snapshot.desired.input.mode,
+        };
+        if self.config.active_relay().is_some() {
+            crate::host::SessionCapabilityProfile::ClipboardOnly.apply(capabilities)
+        } else {
+            capabilities
         }
     }
 
@@ -916,6 +931,11 @@ impl AppSupervisor {
             task.abort();
         }
         self.discovery_epoch = self.discovery_epoch.saturating_add(1);
+        if self.config.active_relay().is_some() {
+            self.discovered_peers.clear();
+            self.snapshot.discovered_peers.clear();
+            return;
+        }
         let epoch = self.discovery_epoch;
         let discovery_config = self.config.discovery.clone();
         let internal = self.internal_tx.clone();
@@ -1046,6 +1066,7 @@ fn apply_settings_to_config(
     settings: &AppSettings,
 ) {
     config.device.device_name = settings.device_name.trim().to_string();
+    config.relay = settings.relay.clone();
     config.clipboard = settings.clipboard.clone();
     config.transfer = settings.transfer.clone();
     config.discovery = settings.discovery.clone();
@@ -1241,7 +1262,7 @@ mod tests {
         let (mut supervisor, _) = AppSupervisor::new(test_config(), false);
         let peer = RuntimePeerSummary { device_id: Uuid::new_v4(), display_name: "peer".into() };
         let other = RuntimePeerSummary { device_id: Uuid::new_v4(), display_name: "other".into() };
-        let status = TransportStatus { input_running: true, clipboard_enabled: true, clipboard_connected: true, audio_running: true, audio_waiting: false, audio_failed: false, audio_unavailable: false, switching: false, failed: false, requires_manual_activation: true, input_hotkey: "ctrl+alt+shift+esc".to_owned() };
+        let status = TransportStatus { relayed: false, input_running: true, clipboard_enabled: true, clipboard_connected: true, audio_running: true, audio_waiting: false, audio_failed: false, audio_unavailable: false, switching: false, failed: false, requires_manual_activation: true, input_hotkey: "ctrl+alt+shift+esc".to_owned() };
         supervisor.handle_runtime_event(RuntimeEvent::Connected(peer.clone()));
         supervisor.handle_runtime_event(RuntimeEvent::Transport { peer: other, status: status.clone() });
         assert!(supervisor.snapshot.sessions[0].transport.is_none());
@@ -1399,6 +1420,7 @@ mod tests {
 
     fn test_config() -> SynlyConfig {
         SynlyConfig {
+            relay: None,
             device: DeviceConfig {
                 device_id: Uuid::nil(),
                 device_name: "test-device".to_string(),

@@ -24,6 +24,7 @@ const TRUSTED_DEVICES_FILE_NAME: &str = "trusted-devices.toml";
 #[serde(deny_unknown_fields)]
 struct MainConfigFile {
     version: u32,
+    relay: Option<super::schema::RelaySettings>,
     device: DeviceFileConfig,
     clipboard: ClipboardConfig,
     transfer: TransferConfig,
@@ -209,6 +210,7 @@ impl MainConfigFile {
             clipboard: ClipboardConfig::default(),
             transfer: TransferConfig::default(),
             notifications: NotificationConfig::default(),
+            relay: None,
             discovery: DiscoveryConfig::default(),
             ui: UiConfig::default(),
             update: UpdateConfig::default(),
@@ -234,6 +236,7 @@ impl MainConfigFile {
             clipboard: self.clipboard,
             transfer: self.transfer,
             notifications: self.notifications,
+            relay: self.relay,
             discovery: self.discovery,
             ui: self.ui,
             update: self.update,
@@ -255,6 +258,7 @@ impl From<&SynlyConfig> for MainConfigFile {
             clipboard: config.clipboard.clone(),
             transfer: config.transfer.clone(),
             notifications: config.notifications.clone(),
+            relay: config.relay.clone(),
             discovery: config.discovery.clone(),
             ui: config.ui.clone(),
             update: config.update.clone(),
@@ -727,6 +731,29 @@ mod tests {
             fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap(),
             main_before
         );
+        cleanup_dir(&dir);
+    }
+
+    #[test]
+    fn relay_switch_round_trips_and_restores_direct_join() {
+        use crate::runtime_options::runtime_options_from_config;
+        let dir = unique_test_dir("relay-switch");
+        let mut config = load_or_create_in_dir(&dir).unwrap();
+        config.runtime.connection = Some(ConnectionPreference::Join);
+        config.runtime.peer_query = "desk".into();
+        config.relay = Some(toml::from_str(r#"
+            server_url = "https://example.com/path1/path2/synly"
+            group = "home"
+            bearer_token = "test-only-bearer-token"
+        "#).unwrap());
+        for enabled in [true, false, true] {
+            config.relay.as_mut().unwrap().enabled = enabled;
+            write_toml_atomic(&dir.join(CONFIG_FILE_NAME), &MainConfigFile::from(&config)).unwrap();
+            let loaded = load_or_create_in_dir(&dir).unwrap();
+            assert_eq!(loaded.relay, config.relay);
+            let options = runtime_options_from_config(&loaded, None, false).unwrap();
+            assert_eq!(options.pairing.peer_query.as_deref(), Some(if enabled { "relay:" } else { "desk" }));
+        }
         cleanup_dir(&dir);
     }
 

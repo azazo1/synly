@@ -52,12 +52,16 @@ async fn run() -> anyhow::Result<()> {
 
     // 两条辅助连接并发到达, 只按前导 ID 分流, 然后独立验证各自的会话凭据.
     let dispatch = async {
+        let mut clipboard_peer = None;
         for _ in 0..2 {
-            let (mut socket, _) = listener.accept().await?;
+            let (mut socket, peer) = listener.accept().await?;
             let route = read_preamble(&mut socket).await?;
+            if route != id {
+                clipboard_peer = Some(peer);
+            }
             assert!(routes.dispatch(route, socket));
         }
-        anyhow::Ok(())
+        anyhow::Ok(clipboard_peer.expect("必须接入独立剪贴板连接"))
     };
     let accept_input = async {
         let socket = input.recv().await.unwrap();
@@ -65,7 +69,7 @@ async fn run() -> anyhow::Result<()> {
             .accept_after_preamble(socket, id, &host_secret)
             .await
     };
-    let ((), mut file_rx, mut file_tx, mut input_rx, mut input_tx) = tokio::try_join!(
+    let (clipboard_peer, mut file_rx, mut file_tx, mut input_rx, mut input_tx) = tokio::try_join!(
         dispatch,
         clipboard_host.establish(),
         clipboard_client.establish(),
@@ -74,7 +78,7 @@ async fn run() -> anyhow::Result<()> {
     )?;
     let ports = [
         control_client.get_ref().0.local_addr()?,
-        file_tx.get_ref().0.local_addr()?,
+        clipboard_peer,
         input_tx.get_ref().0.local_addr()?,
     ];
     assert_eq!(

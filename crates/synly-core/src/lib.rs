@@ -13,6 +13,7 @@ pub mod identity;
 pub mod input;
 pub mod protocol;
 pub mod reconnect;
+pub use synly_relay as relay;
 pub mod settings;
 pub mod size;
 pub mod transport;

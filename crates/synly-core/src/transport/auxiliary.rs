@@ -1,4 +1,6 @@
 //! 已认证控制会话的独立 TCP 连接. 前导仅用于分发, 后续 TLS 必须独立认证.
+use super::stream::ByteStream;
+use crate::relay::{RelayConfig, Role};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::HashMap,
@@ -91,6 +93,16 @@ impl Drop for Incoming {
 }
 
 pub enum ClipboardLink {
+    RelayHost {
+        relay: RelayConfig,
+        id: Uuid,
+        acceptor: TlsAcceptor,
+    },
+    RelayClient {
+        relay: RelayConfig,
+        id: Uuid,
+        connector: TlsConnector,
+    },
     Host {
         incoming: Incoming,
         acceptor: TlsAcceptor,
@@ -118,14 +130,62 @@ impl ClipboardLink {
         }
     }
 
-    pub async fn establish(&mut self) -> Result<tokio_rustls::TlsStream<TcpStream>> {
+    pub fn for_client(
+        address: Option<SocketAddr>,
+        relay: Option<&RelayConfig>,
+        (id, connector): (Uuid, TlsConnector),
+    ) -> Result<Self> {
+        match (address, relay) {
+            (Some(address), None) => Ok(Self::client(address, (id, connector))),
+            (None, Some(relay)) => Ok(Self::RelayClient {
+                relay: relay.clone(),
+                id,
+                connector,
+            }),
+            _ => bail!("剪贴板需要且只能选择一种连接方式"),
+        }
+    }
+
+    pub async fn establish(&mut self) -> Result<tokio_rustls::TlsStream<ByteStream>> {
         match self {
+            Self::RelayHost {
+                relay,
+                id,
+                acceptor,
+            } => {
+                let tunnel = relay.connect_clipboard(Role::Host, id.as_u128()).await?;
+                let stream = tokio::time::timeout(
+                    AUTH_TIMEOUT,
+                    acceptor.accept(ByteStream::new(tunnel.stream)),
+                )
+                .await
+                .context("中转剪贴板 TLS 接入超时")??;
+                Ok(stream.into())
+            }
+            Self::RelayClient {
+                relay,
+                id,
+                connector,
+            } => {
+                let tunnel = relay.connect_clipboard(Role::Join, id.as_u128()).await?;
+                let stream = tokio::time::timeout(
+                    AUTH_TIMEOUT,
+                    connector.connect(
+                        crate::crypto::server_name()?,
+                        ByteStream::new(tunnel.stream),
+                    ),
+                )
+                .await
+                .context("中转剪贴板 TLS 连接超时")??;
+                Ok(stream.into())
+            }
             Self::Host { incoming, acceptor } => {
                 let socket = incoming.recv().await.context("剪贴板路由已关闭")?;
                 socket.set_nodelay(true)?;
-                let stream = tokio::time::timeout(AUTH_TIMEOUT, acceptor.accept(socket))
-                    .await
-                    .context("剪贴板 TLS 接入超时")??;
+                let stream =
+                    tokio::time::timeout(AUTH_TIMEOUT, acceptor.accept(ByteStream::new(socket)))
+                        .await
+                        .context("剪贴板 TLS 接入超时")??;
                 Ok(stream.into())
             }
             Self::Client {
@@ -137,7 +197,7 @@ impl ClipboardLink {
                 socket.set_nodelay(true)?;
                 write_preamble(&mut socket, *id).await?;
                 let stream = connector
-                    .connect(crate::crypto::server_name()?, socket)
+                    .connect(crate::crypto::server_name()?, ByteStream::new(socket))
                     .await?;
                 Ok(stream.into())
             })

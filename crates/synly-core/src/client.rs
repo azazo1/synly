@@ -9,6 +9,7 @@ use crate::protocol::{
     TransferLimits,
 };
 use crate::reconnect::{self, AttemptVerdict, ReconnectPolicy};
+use crate::transport::stream::SessionSocket;
 use crate::settings::{AudioMode, ClipboardMode};
 use crate::transport::stream::{AsyncByteStream, ByteStream};
 use crate::transport::auxiliary::ClipboardLink;
@@ -58,6 +59,7 @@ pub struct ClientConfig {
 
 #[derive(Clone, Debug)]
 pub struct ClientTarget {
+    pub relay: Option<crate::relay::RelayConfig>,
     pub addresses: Vec<Ipv4Addr>,
     pub port: u16,
     pub peer_device_id: Option<Uuid>,
@@ -180,6 +182,12 @@ pub fn start_client(
     target: ClientTarget,
     listener: Arc<dyn ClientListener>,
 ) -> Result<ClientHandle> {
+    if let Some(relay) = &target.relay {
+        relay.validate()?;
+        if !target.addresses.is_empty() || target.port != 0 {
+            bail!("中转和直连目标不能混用");
+        }
+    }
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let state = Arc::new(std::sync::Mutex::new(ClientState::Connecting));
     let cancellation = CancellationToken::new();
@@ -309,11 +317,10 @@ async fn connect_and_run(
     set_state(state, ClientState::Connecting);
     listener.on_event(ClientEvent::StateChanged(ClientState::Connecting));
     if let Some(trusted) = trusted_device_for_target(config, target) {
-        let Some(socket) = connect_with_rediscovery(config, target).await? else {
-            bail!("目标设备没有可用地址");
-        };
-        match connect_trusted(config, socket, trusted).await {
+        let socket = dial(config, target).await?;
+        match connect_trusted(config, socket, trusted, target.relay.as_ref()).await {
             Ok(session) => {
+                target.peer_device_id = Some(session.remote.device_id);
                 return run_session(config, listener, commands, state, session, cancellation).await;
             }
             Err(err) => {
@@ -322,12 +329,19 @@ async fn connect_and_run(
         }
     }
 
-    let Some(socket) = connect_with_rediscovery(config, target).await? else {
-        bail!("目标设备没有可用地址");
-    };
+    let socket = dial(config, target).await?;
     let session =
         connect_bootstrap(config, socket, target, listener, commands, cancellation).await?;
+    target.peer_device_id = Some(session.remote.device_id);
     run_session(config, listener, commands, state, session, cancellation).await
+}
+
+async fn dial(config: &ClientConfig, target: &mut ClientTarget) -> Result<SessionSocket> {
+    if let Some(relay) = &target.relay {
+        return SessionSocket::join(relay).await;
+    }
+    let socket = connect_with_rediscovery(config, target).await?.context("目标设备没有可用地址")?;
+    Ok(SessionSocket::direct(socket)?)
 }
 
 async fn connect_with_rediscovery(
@@ -478,13 +492,14 @@ async fn connect_tcp(address: Ipv4Addr, port: u16) -> Result<TcpStream> {
 
 async fn connect_trusted(
     config: &ClientConfig,
-    socket: TcpStream,
+    socket: SessionSocket,
     trusted: &TrustedDeviceConfig,
+    relay: Option<&crate::relay::RelayConfig>,
 ) -> Result<AuthenticatedSession> {
-    let remote_socket = socket.peer_addr().ok();
+    let SessionSocket { stream: socket, direct: remote_socket } = socket;
     let connector = crypto::build_client_connector(&config.device, &trusted.tls_root_certificate)?;
     let stream = connector.connect(crypto::server_name()?, socket).await?;
-    complete_trusted_pairing(config, stream, trusted, remote_socket).await
+    complete_trusted_pairing(config, stream, trusted, remote_socket, relay).await
 }
 
 async fn complete_trusted_pairing<T: AsyncByteStream + 'static>(
@@ -492,6 +507,7 @@ async fn complete_trusted_pairing<T: AsyncByteStream + 'static>(
     mut stream: TlsStream<T>,
     trusted: &TrustedDeviceConfig,
     remote_socket: Option<std::net::SocketAddr>,
+    relay: Option<&crate::relay::RelayConfig>,
 ) -> Result<AuthenticatedSession> {
     let request_id = Uuid::new_v4().to_string();
     let exporter = crypto::export_keying_material_from_client(&stream, &request_id)?;
@@ -560,7 +576,7 @@ async fn complete_trusted_pairing<T: AsyncByteStream + 'static>(
         other => bail!("意外的可信配对响应: {other:?}"),
     };
     Ok(AuthenticatedSession {
-        clipboard: ClipboardLink::client(remote_socket.context("缺少控制连接对端地址")?, crypto::clipboard_client(&stream)?),
+        clipboard: ClipboardLink::for_client(remote_socket, relay, crypto::clipboard_client(&stream)?)?,
         stream: ByteStream::new(stream),
         remote_socket,
         remote,
@@ -571,7 +587,7 @@ async fn complete_trusted_pairing<T: AsyncByteStream + 'static>(
 
 async fn connect_bootstrap(
     config: &mut ClientConfig,
-    socket: TcpStream,
+    socket: SessionSocket,
     target: &ClientTarget,
     listener: &Arc<dyn ClientListener>,
     commands: &mut mpsc::UnboundedReceiver<ClientCommand>,
@@ -584,13 +600,13 @@ async fn connect_bootstrap(
 
 async fn connect_bootstrap_inner(
     config: &mut ClientConfig,
-    mut socket: TcpStream,
-    _target: &ClientTarget,
+    socket: SessionSocket,
+    target: &ClientTarget,
     listener: &Arc<dyn ClientListener>,
     commands: &mut mpsc::UnboundedReceiver<ClientCommand>,
     cancellation: &CancellationToken,
 ) -> Result<AuthenticatedSession> {
-    let remote_socket = socket.peer_addr().ok();
+    let SessionSocket { stream: mut socket, direct: remote_socket } = socket;
     let client_bootstrap_key = crypto::generate_bootstrap_key_material()?;
     let client_bootstrap_public_key = client_bootstrap_key.public_key_encoded();
     let client_display = crypto::bootstrap_public_key_display(&client_bootstrap_public_key)?;
@@ -790,7 +806,7 @@ async fn connect_bootstrap_inner(
     }
 
     Ok(AuthenticatedSession {
-        clipboard: ClipboardLink::client(remote_socket.context("缺少控制连接对端地址")?, crypto::clipboard_client(&stream)?),
+        clipboard: ClipboardLink::for_client(remote_socket, target.relay.as_ref(), crypto::clipboard_client(&stream)?)?,
         stream: ByteStream::new(stream),
         remote_socket,
         remote,
@@ -1128,7 +1144,7 @@ mod tests {
             clipboard_mode: ClipboardMode::Both,
             instance_name: None, request_trust: false, discovery: None,
         };
-        super::start_client(config, super::ClientTarget { addresses: Vec::new(), port: 0, peer_device_id: None }, listener).unwrap()
+        super::start_client(config, super::ClientTarget { relay: None, addresses: Vec::new(), port: 0, peer_device_id: None }, listener).unwrap()
     }
 
     struct ExitListener {
@@ -1260,7 +1276,7 @@ mod tests {
             finished_rx.await.unwrap();
         });
         let stream = connector.connect(crypto::server_name().unwrap(), ByteStream::new(client_io)).await.unwrap();
-        let session = super::complete_trusted_pairing(&client, stream, &trusted_server, Some(address)).await.unwrap();
+        let session = super::complete_trusted_pairing(&client, stream, &trusted_server, Some(address), None).await.unwrap();
         assert_eq!(session.remote.device_id, trusted_server.device_id);
         assert_eq!(session.remote_socket, Some(address));
         let state = std::sync::Arc::new(std::sync::Mutex::new(super::ClientState::Connecting));

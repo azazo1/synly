@@ -273,7 +273,15 @@ pub struct FfiClientConfig {
 }
 
 #[derive(uniffi::Record)]
+pub struct FfiRelayConfig {
+    pub server_url: String,
+    pub group: String,
+    pub bearer_token: String,
+}
+
+#[derive(uniffi::Record)]
 pub struct FfiClientTarget {
+    pub relay: Option<FfiRelayConfig>,
     pub addresses: Vec<String>,
     pub port: u16,
     pub peer_device_id: Option<String>,
@@ -615,6 +623,11 @@ pub fn start_client(
             discovery,
         },
         client::ClientTarget {
+            relay: target.relay.map(|relay| crate::relay::RelayConfig {
+                server_url: relay.server_url,
+                group: relay.group,
+                bearer_token: relay.bearer_token,
+            }),
             addresses,
             port: target.port,
             peer_device_id,

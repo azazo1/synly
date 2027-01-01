@@ -16,6 +16,7 @@ import uniffi.synly_core.FfiClientHandle
 import uniffi.synly_core.FfiClientListener
 import uniffi.synly_core.FfiClientState
 import uniffi.synly_core.FfiClientTarget
+import uniffi.synly_core.FfiRelayConfig
 import uniffi.synly_core.FfiClipboardFile
 import uniffi.synly_core.FfiClipboardMode
 import uniffi.synly_core.FfiDiscoveryConfig
@@ -36,6 +37,8 @@ object SynlyEngine {
 
     @Volatile
     private var currentTarget: SynlyTarget? = null
+
+    fun usesRelay(): Boolean = currentTarget?.relay != null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -166,13 +169,14 @@ object SynlyEngine {
             discovery = discoveryConfig(settings),
         )
         val ffiTarget = FfiClientTarget(
+            relay = target.relay?.let { FfiRelayConfig(it.serverUrl, it.group, it.bearerToken) },
             addresses = target.addresses,
             port = target.port.toUShort(),
             peerDeviceId = target.peerDeviceId,
         )
         runCatching {
             handle = startClient(config, ffiTarget, listener(generation))
-            SynlyLog.i(TAG, "客户端已启动: ${target.addresses.joinToString()}:${target.port}")
+            SynlyLog.i(TAG, "客户端已启动: ${targetLabel(context, target)}")
         }.onFailure { error ->
             retireClient()
             SynlyLog.e(TAG, "启动客户端失败", error)
@@ -297,6 +301,7 @@ object SynlyEngine {
     }
 
     fun targetLabel(context: Context, target: SynlyTarget): String {
+        target.relay?.let { return "中转组 ${it.group}" }
         val trustedName = target.peerDeviceId
             ?.let { id ->
                 TrustedDeviceStore.list(context).firstOrNull { it.deviceId == id }?.deviceName
@@ -313,6 +318,12 @@ object SynlyEngine {
         val settings = SettingsStore.load(context)
         val target = settings.lastTarget ?: return
         if (target != currentTarget) return
+        if (target.relay != null) {
+            val updated = target.copy(peerDeviceId = remoteDeviceId)
+            SettingsStore.save(context, settings.copy(lastTarget = updated))
+            currentTarget = updated
+            return
+        }
         if (target.peerDeviceId != null && target.peerDeviceId != remoteDeviceId) return
         val normalized = address?.trim()?.takeIf { it.isNotEmpty() }
             ?: target.addresses.firstOrNull()

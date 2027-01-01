@@ -1737,6 +1737,8 @@ public object FfiConverterTypeFfiClientConfig: FfiConverterRustBuffer<FfiClientC
 
 
 data class FfiClientTarget (
+    var `relay`: FfiRelayConfig?
+    ,
     var `addresses`: List<kotlin.String>
     , 
     var `port`: kotlin.UShort
@@ -1758,6 +1760,7 @@ data class FfiClientTarget (
 public object FfiConverterTypeFfiClientTarget: FfiConverterRustBuffer<FfiClientTarget> {
     override fun read(buf: ByteBuffer): FfiClientTarget {
         return FfiClientTarget(
+            FfiConverterOptionalTypeFfiRelayConfig.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterUShort.read(buf),
             FfiConverterOptionalString.read(buf),
@@ -1765,12 +1768,14 @@ public object FfiConverterTypeFfiClientTarget: FfiConverterRustBuffer<FfiClientT
     }
 
     override fun allocationSize(value: FfiClientTarget) = (
+            FfiConverterOptionalTypeFfiRelayConfig.allocationSize(value.`relay`) +
             FfiConverterSequenceString.allocationSize(value.`addresses`) +
             FfiConverterUShort.allocationSize(value.`port`) +
             FfiConverterOptionalString.allocationSize(value.`peerDeviceId`)
     )
 
     override fun write(value: FfiClientTarget, buf: ByteBuffer) {
+            FfiConverterOptionalTypeFfiRelayConfig.write(value.`relay`, buf)
             FfiConverterSequenceString.write(value.`addresses`, buf)
             FfiConverterUShort.write(value.`port`, buf)
             FfiConverterOptionalString.write(value.`peerDeviceId`, buf)
@@ -2029,6 +2034,43 @@ public object FfiConverterTypeFfiDiscoveryConfig: FfiConverterRustBuffer<FfiDisc
             FfiConverterOptionalString.write(value.`lndServerUrl`, buf)
             FfiConverterOptionalString.write(value.`lndBearerToken`, buf)
             FfiConverterOptionalString.write(value.`lndDiscoveryDomain`, buf)
+    }
+}
+
+
+
+data class FfiRelayConfig (
+    var `serverUrl`: kotlin.String
+    ,
+    var `group`: kotlin.String
+    ,
+    var `bearerToken`: kotlin.String
+){
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRelayConfig: FfiConverterRustBuffer<FfiRelayConfig> {
+    override fun read(buf: ByteBuffer): FfiRelayConfig {
+        return FfiRelayConfig(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRelayConfig) = (
+            FfiConverterString.allocationSize(value.`serverUrl`) +
+            FfiConverterString.allocationSize(value.`group`) +
+            FfiConverterString.allocationSize(value.`bearerToken`)
+    )
+
+    override fun write(value: FfiRelayConfig, buf: ByteBuffer) {
+            FfiConverterString.write(value.`serverUrl`, buf)
+            FfiConverterString.write(value.`group`, buf)
+            FfiConverterString.write(value.`bearerToken`, buf)
     }
 }
 
@@ -2781,6 +2823,38 @@ public object FfiConverterOptionalTypeFfiDiscoveryConfig: FfiConverterRustBuffer
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiRelayConfig: FfiConverterRustBuffer<FfiRelayConfig?> {
+    override fun read(buf: ByteBuffer): FfiRelayConfig? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiRelayConfig.read(buf)
+    }
+
+    override fun allocationSize(value: FfiRelayConfig?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiRelayConfig.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiRelayConfig?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiRelayConfig.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
     override fun read(buf: ByteBuffer): List<kotlin.String> {
         val len = buf.getInt()
@@ -2973,4 +3047,3 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
     )
     }
     
-

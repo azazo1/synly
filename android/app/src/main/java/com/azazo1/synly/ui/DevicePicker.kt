@@ -70,7 +70,7 @@ internal fun DevicePicker(
         if (!switching) {
             item {
                 Text("连接电脑", Modifier.padding(top = 16.dp, bottom = 8.dp), style = MaterialTheme.typography.headlineMedium)
-                Text("在同一网络的电脑上打开 Synly 主机端.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("选择局域网电脑, 或通过中转连接其他网络的电脑.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         if (error != null) item { Text(error, Modifier.padding(top = 12.dp), color = MaterialTheme.colorScheme.error) }
@@ -112,6 +112,7 @@ internal fun DevicePicker(
         item {
             TextButton(onClick = { manual = true }) { Text("手动输入地址") }
         }
+        item { RelayConnection(settings.lastTarget?.relay, onConnect) }
     }
     if (manual) ManualAddressDialog(onDismiss = { manual = false }, onConnect = onConnect)
 }

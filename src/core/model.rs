@@ -71,6 +71,7 @@ pub struct SessionView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppSettings {
     pub device_name: String,
+    pub relay: Option<crate::config::RelaySettings>,
     pub clipboard: ClipboardConfig,
     pub transfer: TransferConfig,
     pub discovery: DiscoveryConfig,
@@ -82,6 +83,7 @@ impl AppSettings {
     pub fn from_config(config: &SynlyConfig) -> Self {
         Self {
             device_name: config.device.device_name.clone(),
+            relay: config.relay.clone(),
             clipboard: config.clipboard.clone(),
             transfer: config.transfer.clone(),
             discovery: config.discovery.clone(),

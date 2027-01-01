@@ -40,7 +40,7 @@ object SettingsStore {
                     }
                 }
             }.getOrDefault(emptyList())
-        } ?: lastTarget?.let(::listOf).orEmpty()
+        } ?: lastTarget?.takeIf { it.relay == null }?.let(::listOf).orEmpty()
         return SynlySettings(
             clipboardMode = parseMode(prefs.getString("clipboard_mode", null)),
             mdnsEnabled = prefs.getBoolean("mdns_enabled", true),
@@ -59,7 +59,7 @@ object SettingsStore {
             deviceName = prefs.getString("device_name", null) ?: DEFAULT_DEVICE_NAME,
             autoReconnect = prefs.getBoolean("auto_reconnect", true),
             lastTarget = lastTarget,
-            recentTargets = recentTargets.take(MAX_RECENT_TARGETS),
+            recentTargets = recentTargets.filter { it.relay == null }.take(MAX_RECENT_TARGETS),
         )
     }
 
@@ -87,6 +87,7 @@ object SettingsStore {
         val lastTarget = settings.lastTarget?.let(::targetJson)
         val recentTargets = JSONArray()
         settings.recentTargets
+            .filter { it.relay == null }
             .distinct()
             .take(MAX_RECENT_TARGETS)
             .forEach { recentTargets.put(targetJson(it)) }
@@ -98,6 +99,13 @@ object SettingsStore {
     }
 
     private fun targetJson(target: SynlyTarget): JSONObject {
+        target.relay?.let { relay ->
+            return JSONObject()
+                .put("relay_url", relay.serverUrl)
+                .put("relay_group", relay.group)
+                .put("relay_token", relay.bearerToken)
+                .put("peer_device_id", target.peerDeviceId.orEmpty())
+        }
         val addresses = JSONArray()
         target.addresses.forEach { addresses.put(it) }
         return JSONObject()
@@ -107,6 +115,13 @@ object SettingsStore {
     }
 
     private fun parseTarget(obj: JSONObject): SynlyTarget? {
+        if (obj.has("relay_url")) {
+            return SynlyTarget(
+                addresses = emptyList(), port = 0,
+                peerDeviceId = obj.optString("peer_device_id").takeIf { it.isNotBlank() },
+                relay = RelayTarget(obj.getString("relay_url"), obj.getString("relay_group"), obj.getString("relay_token")),
+            )
+        }
         val addresses = obj.optJSONArray("addresses") ?: JSONArray()
         val port = obj.optInt("port", 0)
         val parsedAddresses = (0 until addresses.length())

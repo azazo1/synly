@@ -213,6 +213,13 @@ export component AppWindow inherits Window {
     in-out property <string> lnd-server-url;
     in-out property <string> lnd-bearer-token;
     in-out property <string> lnd-discovery-domain;
+    // 连接操作只使用已保存的组, 不读取设置页尚未应用的编辑值.
+    in property <string> saved-relay-group;
+    private property <bool> relay-active: root.saved-relay-group != "";
+    in-out property <bool> relay-enabled: false;
+    in-out property <string> relay-server-url;
+    in-out property <string> relay-group;
+    in-out property <string> relay-bearer-token;
     in-out property <bool> notifications-enabled: true;
     in-out property <bool> start-hidden: false;
     in-out property <bool> close-to-tray: true;
@@ -390,7 +397,7 @@ export component AppWindow inherits Window {
                                                 Text { text: session.subtitle; color: #666c68; font-size: 11px; wrap: word-wrap; }
                                             }
                                             Rectangle { horizontal-stretch: 1; }
-                                            Button { text: "设为活跃"; enabled: !session.active; clicked => { root.switch-active-session(session.device-id); } }
+                                            if !root.relay-active: Button { text: "设为活跃"; enabled: !session.active; clicked => { root.switch-active-session(session.device-id); } }
                                             Button { text: "断开"; clicked => { root.disconnect-session(session.device-id); } }
                                         }
                                     }
@@ -403,8 +410,15 @@ export component AppWindow inherits Window {
                             }
                             HorizontalLayout {
                                 spacing: 6px;
-                                Button { text: "监听"; enabled: !root.session-active; clicked => { root.start-hosting(); } }
-                                Button { text: "连接"; enabled: !root.session-active; clicked => { root.selected-page = 1; } }
+                                Button { text: root.relay-active ? "作为组主机" : "监听"; enabled: !root.session-active; clicked => { root.start-hosting(); } }
+                                Button {
+                                    text: root.relay-active ? "加入中转组" : "连接";
+                                    enabled: !root.session-active;
+                                    clicked => {
+                                        if root.relay-active { root.connect-query(); }
+                                        else { root.selected-page = 1; }
+                                    }
+                                }
                                 Button { text: "断开全部"; enabled: root.session-active; clicked => { root.disconnect(); } }
                             }
                         }
@@ -425,6 +439,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 Text { text: "音频"; color: #555d59; width: 58px; vertical-alignment: center; }
                                 audio-box := ComboBox {
+                                    enabled: !root.relay-active;
                                     model: ["关闭", "发送", "接收"];
                                     current-index <=> root.audio-mode-index;
                                     selected(_) => { root.set-audio-mode(audio-box.current-index); }
@@ -433,6 +448,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 Text { text: "输入"; color: #555d59; width: 58px; vertical-alignment: center; }
                                 input-box := ComboBox {
+                                    enabled: !root.relay-active;
                                     model: ["关闭", "发送控制", "接受控制"];
                                     current-index <=> root.input-mode-index;
                                     selected(_) => { root.set-input-mode(input-box.current-index); }
@@ -441,6 +457,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 Text { text: "接收声道"; color: #555d59; width: 58px; vertical-alignment: center; }
                                 layout-box := ComboBox {
+                                    enabled: !root.relay-active;
                                     model: ["立体声", "5.1", "7.1"];
                                     current-index <=> root.audio-layout-index;
                                     selected(_) => { root.set-audio-layout(layout-box.current-index); }
@@ -504,10 +521,17 @@ export component AppWindow inherits Window {
                     height: 34px;
                     Text { text: "设备"; font-size: 22px; font-weight: 680; color: #202523; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
-                    Button { text: "刷新"; clicked => { root.refresh-discovery(); } }
+                    if !root.relay-active: Button { text: "刷新"; clicked => { root.refresh-discovery(); } }
                     Button { text: "断开"; enabled: root.session-active; clicked => { root.disconnect(); } }
                 }
-                HorizontalLayout {
+                if root.relay-active: HorizontalLayout {
+                    height: 34px;
+                    spacing: 6px;
+                    Text { text: "中转组: " + root.saved-relay-group; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Button { text: "中转设置"; clicked => { root.selected-page = 4; } }
+                    Button { text: "加入中转组"; enabled: !root.session-active; clicked => { root.connect-query(); } }
+                }
+                if !root.relay-active: HorizontalLayout {
                     height: 34px;
                     spacing: 6px;
                     LineEdit { text <=> root.peer-query; placeholder-text: "设备名, ID 或地址"; horizontal-stretch: 1; }
@@ -554,7 +578,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             spacing: 6px;
                             Text { text: "控制方向"; color: #737b77; font-size: 11px; }
-                            ComboBox { model: ["关闭", "发送控制", "接受控制"]; current-index <=> root.input-mode-index; }
+                            ComboBox { model: ["关闭", "发送控制", "接受控制"]; current-index <=> root.input-mode-index; enabled: !root.relay-active; }
                             Text { text: "屏幕边缘"; color: #737b77; font-size: 11px; }
                             ComboBox { model: ["左侧", "右侧", "顶部", "底部"]; current-index <=> root.input-edge-index; }
                             Text { text: "重置输入流热键"; color: #737b77; font-size: 11px; }
@@ -672,10 +696,10 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             VerticalLayout {
                                 spacing: 6px;
-                                ComboBox { model: ["监听连接", "连接设备"]; current-index <=> root.connection-index; }
+                                ComboBox { model: ["主机 (host)", "加入 (join)"]; current-index <=> root.connection-index; }
                                 LineEdit { text <=> root.instance-name; placeholder-text: "实例名"; }
-                                LineEdit { text <=> root.peer-query; placeholder-text: "目标设备"; enabled: root.connection-index == 1; }
-                                LineEdit { text <=> root.port-text; placeholder-text: "监听端口, 留空自动分配"; enabled: root.connection-index == 0; input-type: number; }
+                                LineEdit { text <=> root.peer-query; placeholder-text: "直连目标设备"; enabled: !root.relay-enabled && root.connection-index == 1; }
+                                LineEdit { text <=> root.port-text; placeholder-text: "监听端口, 留空自动分配"; enabled: !root.relay-enabled && root.connection-index == 0; input-type: number; }
                             }
                         }
                         Panel {
@@ -685,12 +709,47 @@ export component AppWindow inherits Window {
                                 spacing: 5px;
                                 LineEdit { text <=> root.device-name; placeholder-text: "设备名"; }
                                 HorizontalLayout {
-                                    CheckBox { text: "mDNS"; checked <=> root.mdns-enabled; }
-                                    CheckBox { text: "LND"; checked <=> root.lnd-enabled; }
+                                    CheckBox { text: "mDNS"; checked <=> root.mdns-enabled; enabled: !root.relay-enabled; }
+                                    CheckBox { text: "LND"; checked <=> root.lnd-enabled; enabled: !root.relay-enabled; }
                                 }
-                                LineEdit { text <=> root.lnd-server-url; placeholder-text: "LND 服务 URL"; enabled: root.lnd-enabled; }
-                                LineEdit { text <=> root.lnd-bearer-token; placeholder-text: "LND bearer token"; input-type: password; enabled: root.lnd-enabled; }
-                                LineEdit { text <=> root.lnd-discovery-domain; placeholder-text: "LND discovery domain, 可选"; enabled: root.lnd-enabled; }
+                                LineEdit { text <=> root.lnd-server-url; placeholder-text: "LND 服务 URL"; enabled: root.lnd-enabled && !root.relay-enabled; }
+                                LineEdit { text <=> root.lnd-bearer-token; placeholder-text: "LND bearer token"; input-type: password; enabled: root.lnd-enabled && !root.relay-enabled; }
+                                LineEdit { text <=> root.lnd-discovery-domain; placeholder-text: "LND discovery domain, 可选"; enabled: root.lnd-enabled && !root.relay-enabled; }
+                            }
+                        }
+                    }
+                    Panel {
+                        title: "跨网中转";
+                        vertical-stretch: 0;
+                        VerticalLayout {
+                            spacing: 7px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                CheckBox { text: "启用中转"; checked <=> root.relay-enabled; }
+                                Text {
+                                    text: root.relay-enabled ? "只同步剪贴板和文件, 暂停局域网发现与直连." : "让不同网络的设备通过同一台服务器同步.";
+                                    color: #535c57; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap;
+                                }
+                            }
+                            if root.relay-enabled: VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    Text { text: "服务器地址"; width: 104px; vertical-alignment: center; }
+                                    LineEdit {
+                                        text <=> root.relay-server-url;
+                                        placeholder-text: "https://example.com/path1/path2/synly";
+                                        edited(_) => { root.relay-bearer-token = ""; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "组名"; width: 104px; vertical-alignment: center; }
+                                    LineEdit { text <=> root.relay-group; placeholder-text: "与服务端一致, 例如 home"; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "Bearer Token"; width: 104px; vertical-alignment: center; }
+                                    LineEdit { text <=> root.relay-bearer-token; input-type: password; placeholder-text: "只填 Token, 更换地址后需重新填写"; }
+                                }
+                                if root.clipboard-mode-index == 0: Text { text: "剪贴板已关闭, 请在状态页选择发送, 接收或双向."; color: #874307; wrap: word-wrap; }
                             }
                         }
                     }
@@ -741,7 +800,7 @@ export component AppWindow inherits Window {
                     }
                     HorizontalLayout {
                         Rectangle { horizontal-stretch: 1; }
-                        Button { text: "保存设置"; clicked => { root.apply-settings(); } }
+                        Button { text: root.session-active ? "应用并按需重连" : "保存设置"; clicked => { root.apply-settings(); } }
                     }
                     if root.settings-error-text != "": Text { text: root.settings-error-text; color: #b3261e; wrap: word-wrap; }
                 }

@@ -27,6 +27,10 @@ Synly 支持 Windows, macOS 和 Linux. 剪贴板同步包含文件传输, 可在
 - 窗口尺寸会持久化并在下次启动时恢复.
 - tracing 同时输出到终端, 日志文件和 GUI 环形日志缓冲区, 日志级别可实时调整. 主程序与 Windows 输入服务/代理统一按日和 1 MiB 大小轮转, 每类最多 5 个文件, 自动清理超过 14 天的归档. 详见 [日志保留与清理](docs/logging.md).
 
+## 跨网中转
+
+家里, 公司和手机流量下的设备可以通过同一台 HTTPS 中转服务器同步剪贴板和文件. 每组一台桌面 host, 其余设备用 join. 双方都主动连接服务器, 不需要开放家里的入站端口. 部署, Bearer Token 与客户端设置见 [跨网中转](docs/relay.md).
+
 ## 安全顺序
 
 局域网未信任设备在 PIN 之前交换一次性 bootstrap 公钥和主动方声明的 device_name. 双方核对 bootstrap 指纹和会话 randomart 后, 使用 PIN 完成 SPAKE2. 设备身份和能力信息只在临时 mTLS 建立后传输, bootstrap 阶段的名称仅用于提示并会在认证后重新校验.

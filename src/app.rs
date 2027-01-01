@@ -4,6 +4,8 @@ use synly_core::transport::frames::FrameSender;
 mod audio_path;
 mod clipboard_delivery;
 mod input_route;
+#[cfg(test)]
+mod relay_tests;
 
 use crate::audio::{self, AudioChannelDirection};
 use crate::clipboard::{ClipboardSync, ClipboardWatcherHandle};
@@ -36,7 +38,7 @@ use crate::settings::{AudioMode, ClipboardMode, ConnectionPreference};
 use crate::system_notification::{
     ConnectionEvent, NotificationPeer, SessionNotifier, SystemNotifier,
 };
-use synly_core::transport::stream::ByteStream;
+use synly_core::transport::stream::{ByteStream, SessionSocket};
 use anyhow::{Context, Result, anyhow, bail};
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::{BTreeMap, HashMap};
@@ -45,7 +47,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{self, Instant};
@@ -74,7 +76,8 @@ pub(crate) enum SessionRole {
 
 pub(crate) struct AuthenticatedSession {
     pub(crate) role: SessionRole,
-    pub(crate) stream: TlsStream<TcpStream>,
+    pub(crate) stream: TlsStream<ByteStream>,
+    relay: Option<synly_core::relay::RelayConfig>,
     pub(crate) trusted_reconnect: bool,
     pub(crate) session_id: Uuid,
     pub(crate) remote: DeviceIdentity,
@@ -142,6 +145,7 @@ struct PairingPeerState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PeerTarget {
+    Relay,
     Discovered(DiscoveredPeer),
     Direct(SocketAddrV4),
 }
@@ -149,6 +153,7 @@ enum PeerTarget {
 impl PeerTarget {
     fn reconnect_query(&self) -> String {
         match self {
+            Self::Relay => "relay:".into(),
             Self::Discovered(peer) => preferred_peer_query(peer),
             Self::Direct(address) => address.to_string(),
         }
@@ -328,6 +333,13 @@ async fn connect_and_run_session(
     notifier: &SystemNotifier,
     direct_target: &mut Option<PeerTarget>,
 ) -> Result<()> {
+    let profile = if matches!(peer_target, PeerTarget::Relay) {
+        SessionCapabilityProfile::ClipboardOnly
+    } else {
+        SessionCapabilityProfile::Full
+    };
+    let filtered = runtime_options_for_profile(options, profile);
+    let options = &filtered;
     let session = connect_to_peer(peer_target, config, options).await?;
     *direct_target = session.remote_socket_addr.and_then(|socket| match socket {
         SocketAddr::V4(address) => Some(PeerTarget::Direct(address)),
@@ -359,7 +371,7 @@ async fn connect_and_run_session(
                 transfer_limits: options.transfer_limits,
                 control: options.control.clone(),
                 clipboard_hub: None,
-                capability_profile: SessionCapabilityProfile::Full,
+                capability_profile: profile,
                 session_shutdown: None,
             },
         ),
@@ -599,20 +611,18 @@ impl<N: SessionNotifier> Drop for SessionNotificationGuard<'_, N> {
 }
 
 pub(crate) async fn handle_incoming_connection(
-    socket: TcpStream,
+    mut socket: BufReader<ByteStream>,
     remote_addr: SocketAddr,
     pairing_throttle: &mut PairingThrottle,
     config: &mut SynlyConfig,
     options: &RuntimeOptions,
     reserver: &ActiveSlotReserver,
 ) -> Result<Option<(AuthenticatedSession, SlotReservation)>> {
-    let mut first_byte = [0u8; 1];
-    let peeked = socket.peek(&mut first_byte).await?;
-    if peeked == 0 {
+    let Some(&first_byte) = socket.fill_buf().await?.first() else {
         return Ok(None);
-    }
+    };
 
-    if first_byte[0] == 0x16 {
+    if first_byte == 0x16 {
         handle_trusted_incoming_connection(socket, remote_addr, config, options, reserver).await
     } else {
         handle_bootstrap_incoming_connection(
@@ -646,16 +656,23 @@ async fn connect_to_peer(
                 Some(trusted_device) => {
                     connect_to_trusted_peer(socket, &device, trusted_device, config, options).await
                 }
-                None => connect_to_untrusted_peer(socket, &device, config, options)
+                None => connect_to_untrusted_peer(SessionSocket::direct(socket)?, &device, config, options)
                     .await
                     .map_err(|err| anyhow!(PairingTerminal(err))),
             }
         }
-        PeerTarget::Direct(address) => {
+        PeerTarget::Direct(_) | PeerTarget::Relay => {
+            let relay = config.active_relay().cloned();
+            let dial = || async {
+                match peer {
+                    PeerTarget::Direct(address) => Ok::<_, anyhow::Error>(SessionSocket::direct(connect_tcp(*address.ip(), address.port()).await?)?),
+                    PeerTarget::Relay => SessionSocket::join(relay.as_ref().context("缺少中转配置")?).await,
+                    _ => unreachable!(),
+                }
+            };
             if should_try_direct_trusted(config, &options.pairing) {
                 match connect_to_direct_trusted_peer(
-                    *address.ip(),
-                    address.port(),
+                    dial().await?,
                     &device,
                     config,
                     options,
@@ -664,12 +681,12 @@ async fn connect_to_peer(
                 {
                     Ok(session) => return Ok(session),
                     Err(err) if !options.pairing.trusted_only => {
-                        tracing::warn!(error = %err, "直连 trusted mTLS 失败, 回退到 bootstrap/PIN");
+                        tracing::warn!(error = %err, "可信 mTLS 失败, 回退到 bootstrap/PIN");
                     }
                     Err(err) => return Err(err),
                 }
             }
-            let socket = connect_tcp(*address.ip(), address.port()).await?;
+            let socket = dial().await?;
             connect_to_untrusted_peer(socket, &device, config, options)
                 .await
                 .map_err(|err| anyhow!(PairingTerminal(err)))
@@ -757,7 +774,7 @@ pub(crate) fn configure_session_socket(socket: &TcpStream) -> Result<()> {
 }
 
 async fn handle_trusted_incoming_connection(
-    socket: TcpStream,
+    socket: impl synly_core::transport::stream::AsyncByteStream + 'static,
     remote_addr: SocketAddr,
     config: &mut SynlyConfig,
     options: &RuntimeOptions,
@@ -771,7 +788,7 @@ async fn handle_trusted_incoming_connection(
     }
 
     let acceptor = crypto::build_server_acceptor(&device, &config.trusted_devices)?;
-    let mut server_stream = acceptor.accept(socket).await?;
+    let mut server_stream = acceptor.accept(ByteStream::new(socket)).await?;
     let frame = read_frame(&mut server_stream, transfer_limits).await?;
     let (request_id, payload, trusted_proof) = match frame {
         Frame::Control(ControlMessage::PairRequest {
@@ -927,11 +944,12 @@ async fn handle_trusted_incoming_connection(
     config.note_trusted_device_session(payload.client.device_id, &payload.client.device_name);
     config.save_trusted_devices()?;
 
-    let tls_stream: TlsStream<TcpStream> = server_stream.into();
+    let tls_stream: TlsStream<_> = server_stream.into();
     Ok(Some((
         AuthenticatedSession {
             role: SessionRole::Host,
             stream: tls_stream,
+            relay: config.active_relay().cloned(),
             trusted_reconnect: true,
             session_id: Uuid::parse_str(&request_id)?,
             remote: payload.client,
@@ -946,7 +964,7 @@ async fn handle_trusted_incoming_connection(
 }
 
 async fn handle_bootstrap_incoming_connection(
-    mut socket: TcpStream,
+    mut socket: BufReader<ByteStream>,
     remote_addr: SocketAddr,
     pairing_throttle: &mut PairingThrottle,
     config: &mut SynlyConfig,
@@ -1180,7 +1198,7 @@ async fn handle_bootstrap_incoming_connection(
     let device = config.device.clone();
     let Some(mut server_stream) = wait_or_cancel_pairing(
         async {
-            Ok(time::timeout(TLS_UPGRADE_TIMEOUT, acceptor.accept(socket))
+            Ok(time::timeout(TLS_UPGRADE_TIMEOUT, acceptor.accept(ByteStream::new(socket)))
                 .await
                 .map_err(|_| anyhow!("等待客户端切换到临时 mTLS 超时"))??)
         },
@@ -1377,11 +1395,12 @@ async fn handle_bootstrap_incoming_connection(
         return Ok(None);
     }
 
-    let tls_stream: TlsStream<TcpStream> = server_stream.into();
+    let tls_stream: TlsStream<_> = server_stream.into();
     Ok(Some((
         AuthenticatedSession {
             role: SessionRole::Host,
             stream: tls_stream,
+            relay: config.active_relay().cloned(),
             trusted_reconnect: false,
             session_id: Uuid::parse_str(&request_id)?,
             remote: payload.client,
@@ -1405,11 +1424,11 @@ async fn connect_to_trusted_peer(
     let remote_socket_addr = socket.peer_addr()?;
     let connector =
         crypto::build_client_connector(device, trusted_device.tls_root_certificate.as_str())?;
-    let client_stream = connector.connect(crypto::server_name()?, socket).await?;
+    let client_stream = connector.connect(crypto::server_name()?, ByteStream::new(socket)).await?;
 
     complete_trusted_client_pairing(
         client_stream,
-        remote_socket_addr,
+        Some(remote_socket_addr),
         device,
         config,
         options,
@@ -1422,8 +1441,7 @@ async fn connect_to_trusted_peer(
 }
 
 async fn connect_to_direct_trusted_peer(
-    address: std::net::Ipv4Addr,
-    port: u16,
+    socket: SessionSocket,
     device: &DeviceConfig,
     config: &mut SynlyConfig,
     options: &RuntimeOptions,
@@ -1434,16 +1452,14 @@ async fn connect_to_direct_trusted_peer(
         );
     }
 
-    let socket = connect_tcp(address, port).await?;
-    let remote_socket_addr = socket.peer_addr()?;
     let connector =
         crypto::build_client_connector_for_trusted_devices(device, &config.trusted_devices)
-            .with_context(|| format!("无法为直连目标 {}:{} 构建可信 mTLS 客户端", address, port))?;
-    let client_stream = connector.connect(crypto::server_name()?, socket).await?;
+            .context("无法构建可信 mTLS 客户端")?;
+    let client_stream = connector.connect(crypto::server_name()?, socket.stream).await?;
 
     complete_trusted_client_pairing(
         client_stream,
-        remote_socket_addr,
+        socket.direct,
         device,
         config,
         options,
@@ -1453,8 +1469,8 @@ async fn connect_to_direct_trusted_peer(
 }
 
 async fn complete_trusted_client_pairing<F>(
-    mut client_stream: ClientTlsStream<TcpStream>,
-    remote_socket_addr: SocketAddr,
+    mut client_stream: ClientTlsStream<ByteStream>,
+    remote_socket_addr: Option<SocketAddr>,
     device: &DeviceConfig,
     config: &mut SynlyConfig,
     options: &RuntimeOptions,
@@ -1548,16 +1564,17 @@ where
     config.note_trusted_device_session(remote.device_id, &remote.device_name);
     config.save_trusted_devices()?;
 
-    let tls_stream: TlsStream<TcpStream> = client_stream.into();
+    let tls_stream: TlsStream<ByteStream> = client_stream.into();
     print_connected_peer(&remote, &remote_capabilities, options.input_mode)?;
     Ok(AuthenticatedSession {
         role: SessionRole::Client,
         stream: tls_stream,
+        relay: config.active_relay().cloned(),
         trusted_reconnect: true,
         session_id: Uuid::parse_str(&request_id)?,
         remote,
         remote_capabilities,
-        remote_socket_addr: Some(remote_socket_addr),
+        remote_socket_addr,
         audio_master_secret,
         input_master_secret,
         capability_profile: SessionCapabilityProfile::Full,
@@ -1565,13 +1582,13 @@ where
 }
 
 async fn connect_to_untrusted_peer(
-    mut socket: TcpStream,
+    socket: SessionSocket,
     device: &DeviceConfig,
     config: &mut SynlyConfig,
     options: &RuntimeOptions,
 ) -> Result<AuthenticatedSession> {
     let transfer_limits = options.transfer_limits;
-    let remote_socket_addr = socket.peer_addr()?;
+    let SessionSocket { stream: mut socket, direct: remote_socket_addr } = socket;
     let client_bootstrap_key = crypto::generate_bootstrap_key_material()?;
     let client_bootstrap_public_key = client_bootstrap_key.public_key_encoded();
     let client_display = crypto::bootstrap_public_key_display(&client_bootstrap_public_key)?;
@@ -1792,16 +1809,17 @@ async fn connect_to_untrusted_peer(
         }
     }
 
-    let tls_stream: TlsStream<TcpStream> = client_stream.into();
+    let tls_stream: TlsStream<ByteStream> = client_stream.into();
     print_connected_peer(&remote, &remote_capabilities, options.input_mode)?;
     Ok(AuthenticatedSession {
         role: SessionRole::Client,
         stream: tls_stream,
+        relay: config.active_relay().cloned(),
         trusted_reconnect: false,
         session_id: Uuid::parse_str(&request_id)?,
         remote,
         remote_capabilities,
-        remote_socket_addr: Some(remote_socket_addr),
+        remote_socket_addr,
         audio_master_secret,
         input_master_secret,
         capability_profile: SessionCapabilityProfile::Full,
@@ -2124,6 +2142,23 @@ fn input_task_restart_required(
         || previous_backend_generation != next_backend_generation
 }
 
+impl AuthenticatedSession {
+    fn clipboard_link(&self, routes: Option<&Routes>) -> Result<ClipboardLink> {
+        match &self.stream {
+            TlsStream::Server(stream) => {
+                let (id, acceptor) = crypto::clipboard_server(stream)?;
+                match &self.relay {
+                    Some(relay) => Ok(ClipboardLink::RelayHost { relay: relay.clone(), id, acceptor }),
+                    None => ClipboardLink::host(routes.context("host 缺少剪贴板连接路由表")?, (id, acceptor)),
+                }
+            }
+            TlsStream::Client(stream) => ClipboardLink::for_client(
+                self.remote_socket_addr, self.relay.as_ref(), crypto::clipboard_client(stream)?,
+            ),
+        }
+    }
+}
+
 pub(crate) async fn run_sync_session(
     session: AuthenticatedSession,
     options: SyncSessionOptions<'_>,
@@ -2135,16 +2170,7 @@ pub(crate) async fn run_sync_session(
         "同步会话已开始"
     );
 
-    let clipboard_link = match &session.stream {
-        TlsStream::Server(stream) => ClipboardLink::host(
-            options.routes.as_ref().context("host 缺少剪贴板连接路由表")?,
-            crypto::clipboard_server(stream)?,
-        )?,
-        TlsStream::Client(stream) => ClipboardLink::client(
-            session.remote_socket_addr.context("缺少主控制连接的对端地址")?,
-            crypto::clipboard_client(stream)?,
-        ),
-    };
+    let clipboard_link = session.clipboard_link(options.routes.as_ref())?;
     let mut reported_transport_status = None;
     let mut input_reconfirm_announced = false;
     let capability_profile = options.capability_profile;
@@ -2288,6 +2314,7 @@ pub(crate) async fn run_sync_session(
         let input_reconfirm_required = matches!(capability_runtime.input_role, Some(LocalInputRole::Send))
             && matches!(input_state, InputConnectionState::Ready { require_manual: true });
         let status = crate::runtime_control::TransportStatus {
+            relayed: !has_lan,
             input_running,
             clipboard_enabled: capability_runtime.clipboard.can_receive || capability_runtime.clipboard.can_send,
             clipboard_connected: *clipboard_connection.borrow_and_update(),
@@ -2609,6 +2636,9 @@ async fn choose_peer(
     discovery_config: &crate::config::DiscoveryConfig,
 ) -> Result<PeerTarget> {
     let query = require_peer_query(peer_query)?;
+    if query == "relay:" {
+        return Ok(PeerTarget::Relay);
+    }
     if let Some(address) = parse_direct_peer_addr(query) {
         return Ok(PeerTarget::Direct(address));
     }
@@ -2622,7 +2652,7 @@ pub(crate) fn known_peer_for_query(
     query: &str,
 ) -> Option<DiscoveredPeer> {
     let query = query.trim();
-    if query.is_empty() || parse_direct_peer_addr(query).is_some() {
+    if query.is_empty() || query == "relay:" || parse_direct_peer_addr(query).is_some() {
         return None;
     }
     select_peer_from_query(peers, query)
@@ -3862,10 +3892,11 @@ mod tests {
         }
     }
 
-    fn sample_config_with_trusted_devices(
+    pub(super) fn sample_config_with_trusted_devices(
         trusted_devices: Vec<TrustedDeviceConfig>,
     ) -> SynlyConfig {
         SynlyConfig {
+            relay: None,
             device: DeviceConfig {
                 device_id: Uuid::nil(),
                 device_name: "local-device".to_string(),
