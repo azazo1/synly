@@ -24,6 +24,7 @@ const TRUSTED_DEVICES_FILE_NAME: &str = "trusted-devices.toml";
 #[serde(deny_unknown_fields)]
 struct MainConfigFile {
     version: u32,
+    relay: Option<synly_core::relay::RelayConfig>,
     device: DeviceFileConfig,
     clipboard: ClipboardConfig,
     transfer: TransferConfig,
@@ -209,6 +210,7 @@ impl MainConfigFile {
             clipboard: ClipboardConfig::default(),
             transfer: TransferConfig::default(),
             notifications: NotificationConfig::default(),
+            relay: None,
             discovery: DiscoveryConfig::default(),
             ui: UiConfig::default(),
             update: UpdateConfig::default(),
@@ -234,6 +236,7 @@ impl MainConfigFile {
             clipboard: self.clipboard,
             transfer: self.transfer,
             notifications: self.notifications,
+            relay: self.relay,
             discovery: self.discovery,
             ui: self.ui,
             update: self.update,
@@ -255,6 +258,7 @@ impl From<&SynlyConfig> for MainConfigFile {
             clipboard: config.clipboard.clone(),
             transfer: config.transfer.clone(),
             notifications: config.notifications.clone(),
+            relay: config.relay.clone(),
             discovery: config.discovery.clone(),
             ui: config.ui.clone(),
             update: config.update.clone(),

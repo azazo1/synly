@@ -18,6 +18,7 @@ const DEFAULT_CLIPBOARD_MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct SynlyConfig {
+    pub relay: Option<synly_core::relay::RelayConfig>,
     pub device: DeviceConfig,
     pub clipboard: ClipboardConfig,
     pub transfer: TransferConfig,

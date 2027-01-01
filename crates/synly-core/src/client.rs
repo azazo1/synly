@@ -9,6 +9,7 @@ use crate::protocol::{
     TransferLimits,
 };
 use crate::reconnect::{self, AttemptVerdict, ReconnectPolicy};
+use crate::transport::stream::SessionSocket;
 use crate::settings::{AudioMode, ClipboardMode};
 use crate::transport::stream::{AsyncByteStream, ByteStream};
 use anyhow::{Context, Result, anyhow, bail};
@@ -57,6 +58,7 @@ pub struct ClientConfig {
 
 #[derive(Clone, Debug)]
 pub struct ClientTarget {
+    pub relay: Option<crate::relay::RelayConfig>,
     pub addresses: Vec<Ipv4Addr>,
     pub port: u16,
     pub peer_device_id: Option<Uuid>,
@@ -175,6 +177,12 @@ pub fn start_client(
     target: ClientTarget,
     listener: Arc<dyn ClientListener>,
 ) -> Result<ClientHandle> {
+    if let Some(relay) = &target.relay {
+        relay.validate()?;
+        if !target.addresses.is_empty() || target.port != 0 {
+            bail!("中转和直连目标不能混用");
+        }
+    }
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let state = Arc::new(std::sync::Mutex::new(ClientState::Connecting));
     let cancellation = CancellationToken::new();
@@ -304,11 +312,10 @@ async fn connect_and_run(
     set_state(state, ClientState::Connecting);
     listener.on_event(ClientEvent::StateChanged(ClientState::Connecting));
     if let Some(trusted) = trusted_device_for_target(config, target) {
-        let Some(socket) = connect_with_rediscovery(config, target).await? else {
-            bail!("目标设备没有可用地址");
-        };
+        let socket = dial(config, target).await?;
         match connect_trusted(config, socket, trusted).await {
             Ok(session) => {
+                target.peer_device_id = Some(session.remote.device_id);
                 return run_session(config, listener, commands, state, session, cancellation).await;
             }
             Err(err) => {
@@ -317,12 +324,19 @@ async fn connect_and_run(
         }
     }
 
-    let Some(socket) = connect_with_rediscovery(config, target).await? else {
-        bail!("目标设备没有可用地址");
-    };
+    let socket = dial(config, target).await?;
     let session =
         connect_bootstrap(config, socket, target, listener, commands, cancellation).await?;
+    target.peer_device_id = Some(session.remote.device_id);
     run_session(config, listener, commands, state, session, cancellation).await
+}
+
+async fn dial(config: &ClientConfig, target: &mut ClientTarget) -> Result<SessionSocket> {
+    if let Some(relay) = &target.relay {
+        return SessionSocket::join(relay).await;
+    }
+    let socket = connect_with_rediscovery(config, target).await?.context("目标设备没有可用地址")?;
+    Ok(SessionSocket::direct(socket)?)
 }
 
 async fn connect_with_rediscovery(
@@ -473,10 +487,10 @@ async fn connect_tcp(address: Ipv4Addr, port: u16) -> Result<TcpStream> {
 
 async fn connect_trusted(
     config: &ClientConfig,
-    socket: TcpStream,
+    socket: SessionSocket,
     trusted: &TrustedDeviceConfig,
 ) -> Result<AuthenticatedSession> {
-    let remote_socket = socket.peer_addr().ok();
+    let SessionSocket { stream: socket, direct: remote_socket } = socket;
     let connector = crypto::build_client_connector(&config.device, &trusted.tls_root_certificate)?;
     let stream = connector.connect(crypto::server_name()?, socket).await?;
     complete_trusted_pairing(config, stream, trusted, remote_socket).await
@@ -565,7 +579,7 @@ async fn complete_trusted_pairing<T: AsyncByteStream + 'static>(
 
 async fn connect_bootstrap(
     config: &mut ClientConfig,
-    socket: TcpStream,
+    socket: SessionSocket,
     target: &ClientTarget,
     listener: &Arc<dyn ClientListener>,
     commands: &mut mpsc::UnboundedReceiver<ClientCommand>,
@@ -578,13 +592,13 @@ async fn connect_bootstrap(
 
 async fn connect_bootstrap_inner(
     config: &mut ClientConfig,
-    mut socket: TcpStream,
+    socket: SessionSocket,
     _target: &ClientTarget,
     listener: &Arc<dyn ClientListener>,
     commands: &mut mpsc::UnboundedReceiver<ClientCommand>,
     cancellation: &CancellationToken,
 ) -> Result<AuthenticatedSession> {
-    let remote_socket = socket.peer_addr().ok();
+    let SessionSocket { stream: mut socket, direct: remote_socket } = socket;
     let client_bootstrap_key = crypto::generate_bootstrap_key_material()?;
     let client_bootstrap_public_key = client_bootstrap_key.public_key_encoded();
     let client_display = crypto::bootstrap_public_key_display(&client_bootstrap_public_key)?;
@@ -1112,7 +1126,7 @@ mod tests {
             clipboard_mode: ClipboardMode::Both,
             instance_name: None, request_trust: false, discovery: None,
         };
-        super::start_client(config, super::ClientTarget { addresses: Vec::new(), port: 0, peer_device_id: None }, listener).unwrap()
+        super::start_client(config, super::ClientTarget { relay: None, addresses: Vec::new(), port: 0, peer_device_id: None }, listener).unwrap()
     }
 
     struct ExitListener {

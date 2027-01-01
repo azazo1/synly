@@ -114,7 +114,7 @@ object ConfigBackup {
     }
 
     private fun targetJson(target: SynlyTarget?): Any {
-        if (target == null) return JSONObject.NULL
+        if (target == null || target.relay != null) return JSONObject.NULL
         val addresses = JSONArray()
         target.addresses.forEach { addresses.put(it) }
         return JSONObject()

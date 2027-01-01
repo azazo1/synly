@@ -5,6 +5,23 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// 只有直连设备地址能用于快速重连或辅助通道, 中转服务器不是目标设备.
+pub struct SessionSocket {
+    pub stream: ByteStream,
+    pub direct: Option<std::net::SocketAddr>,
+}
+
+impl SessionSocket {
+    pub fn direct(socket: tokio::net::TcpStream) -> std::io::Result<Self> {
+        Ok(Self { direct: Some(socket.peer_addr()?), stream: ByteStream::new(socket) })
+    }
+
+    pub async fn join(relay: &crate::relay::RelayConfig) -> anyhow::Result<Self> {
+        let tunnel = relay.connect(crate::relay::Role::Join).await?;
+        Ok(Self { direct: None, stream: ByteStream::new(tunnel.stream) })
+    }
+}
+
 pub trait AsyncByteStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncByteStream for T {}

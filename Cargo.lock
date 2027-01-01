@@ -6463,6 +6463,7 @@ dependencies = [
  "socket2",
  "spake2",
  "synly-core",
+ "synly-relay",
  "tar",
  "tokio",
  "tokio-rustls",
@@ -6501,6 +6502,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "spake2",
+ "synly-relay",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -6510,6 +6512,24 @@ dependencies = [
  "url",
  "uuid",
  "x509-parser",
+]
+
+[[package]]
+name = "synly-relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde",
+ "subtle",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -42,6 +42,7 @@ pub struct RuntimePeerSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransportStatus {
+    pub relayed: bool,
     pub input_running: bool,
     pub clipboard_enabled: bool,
     pub audio_running: bool,

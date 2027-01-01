@@ -5,7 +5,7 @@ edition = "2024"
 default-run = "synly"
 
 [workspace]
-members = ["crates/synly-core"]
+members = ["crates/synly-core", "crates/synly-relay"]
 resolver = "3"
 
 [features]
@@ -107,5 +107,6 @@ windows-sys = { version = "0.61.2", features = [
 gtk = "0.18.2"
 
 [dev-dependencies]
+synly-relay = { path = "crates/synly-relay" }
 axum = "0.8.1"
 tokio = { version = "1.49.0", features = ["test-util"] }

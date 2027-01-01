@@ -249,6 +249,12 @@ private fun HomeScreen(onOpenSettings: () -> Unit, onOpenLogs: () -> Unit) {
                 }
             }
 
+            item {
+                RelayConnection(settings.lastTarget?.relay, uiState.state == null) { target ->
+                    connectSync(context, target)
+                }
+            }
+
             item { HorizontalDivider() }
 
             item {

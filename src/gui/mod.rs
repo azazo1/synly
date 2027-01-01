@@ -1493,6 +1493,9 @@ fn audio_mode_from_index(index: i32) -> AudioMode {
 fn transport_summary(status: &crate::runtime_control::TransportStatus) -> String {
     let input = if status.failed { "失败暂停" } else if status.switching { "协商中" } else if status.input_running { "已连接" } else { "关闭或等待协商" };
     let clipboard = if status.clipboard_enabled { "已连接" } else { "关闭" };
+    if status.relayed {
+        return format!("跨网中转 / 剪贴板 {clipboard} / 不转发输入和音频");
+    }
     let audio = if status.audio_failed { "失败暂停" } else if status.audio_unavailable { "等待已绑定局域网" } else if status.audio_waiting { "等待 UDP 接收端口" } else if status.audio_running { "局域网 UDP" } else { "关闭或等待协商" };
     // 需要人工确认时把热键直接写出来, 否则用户只看到"输入暂停"而不知道该按什么.
     let reconfirm = if status.requires_manual_activation { format!(" [输入已重建, 按 {} 确认后可再次移至边缘]", status.input_hotkey) } else { String::new() };

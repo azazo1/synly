@@ -49,6 +49,11 @@ pub fn runtime_options_from_config(
     validate_runtime_config(&config.runtime, headless)?;
     let runtime = &config.runtime;
     let connection = runtime.connection.context("配置中缺少连接方式")?;
+    if connection == ConnectionPreference::Join && runtime.peer_query.trim() == "relay:" {
+        config.relay.as_ref().context("请先配置中转服务 [relay]")?.validate()?;
+    } else if connection == ConnectionPreference::Host && let Some(relay) = &config.relay {
+        relay.validate()?;
+    }
     let pin = pin.as_deref().map(normalize_pin).transpose()?;
     let input = InputRuntimeOptions {
         mode: runtime.input.mode,
@@ -223,6 +228,7 @@ mod tests {
 
     fn test_config() -> SynlyConfig {
         SynlyConfig {
+            relay: None,
             device: DeviceConfig {
                 device_id: Uuid::nil(),
                 device_name: "test-device".to_string(),

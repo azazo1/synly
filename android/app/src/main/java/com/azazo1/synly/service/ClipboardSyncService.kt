@@ -95,8 +95,13 @@ class ClipboardSyncService : android.app.Service() {
             buildNotification(currentUi.state, currentUi.connectedDevice, currentUi.targetLabel),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
-        acquireMulticastLock()
-        monitorWifiAvailability()
+        if (SynlyEngine.usesRelay()) {
+            stopMonitoringWifi()
+            releaseMulticastLock()
+        } else {
+            acquireMulticastLock()
+            monitorWifiAvailability()
+        }
         if (notificationJob == null) {
             notificationJob = scope.launch {
                 SynlyEngine.uiState.collect { ui ->
@@ -279,6 +284,7 @@ class ClipboardSyncService : android.app.Service() {
     // Wi-Fi 连接与热点都能承载局域网同步, 其中热点不会以 TRANSPORT_WIFI 网络的形式出现,
     // 所以再按本机接口判断一次.
     private suspend fun hasWifiSideNetwork(): Boolean {
+        if (SynlyEngine.usesRelay()) return true
         val manager = connectivityManager ?: return false
         val wifiNetwork = manager.allNetworks.any { network ->
             manager.getNetworkCapabilities(network)

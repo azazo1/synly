@@ -1,5 +1,6 @@
 pub(crate) mod active_slot;
 pub(crate) mod clipboard_hub;
+mod listener;
 pub(crate) mod session;
 
 pub(crate) use active_slot::{ActiveSlot, ActiveSlotReserver, ExpiryAction, SlotReservation};
@@ -7,14 +8,16 @@ pub(crate) use clipboard_hub::ClipboardHub;
 pub(crate) use session::InputRouteRegistry;
 
 use crate::app::{
-    PairingThrottle, configure_session_socket, finish_ctrl_c, handle_incoming_connection,
-    identity_display_name, print_host_ready, refresh_runtime_options, run_advertisement_updates,
+    PairingThrottle, finish_ctrl_c, handle_incoming_connection,
+    identity_display_name, refresh_runtime_options,
 };
 use crate::config::SynlyConfig;
-use crate::discovery::{self, Advertisement};
+use listener::{Incoming, Listener};
+use synly_core::transport::stream::ByteStream;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use crate::input;
 use crate::protocol::{
-    ControlMessage, Frame, FrameWriter, PROTOCOL_VERSION, RuntimeCapabilities, TransferLimits,
+    ControlMessage, Frame, FrameWriter, RuntimeCapabilities, TransferLimits,
 };
 use crate::runtime_control::{RuntimeCommand, RuntimeEvent, RuntimeLifecycle, RuntimePeerSummary};
 use crate::runtime_options::RuntimeOptions;
@@ -54,7 +57,7 @@ impl SessionCapabilityProfile {
 }
 
 async fn write_pairing_busy_error(
-    socket: &mut tokio::net::TcpStream,
+    socket: &mut BufReader<ByteStream>,
     transfer_limits: TransferLimits,
 ) -> Result<()> {
     FrameWriter::with_limits(socket, transfer_limits)
@@ -124,7 +127,7 @@ pub(crate) async fn run_host_runtime(
     mut options: RuntimeOptions,
     mut commands: mpsc::UnboundedReceiver<RuntimeCommand>,
 ) -> Result<()> {
-    let device = config.device.clone();
+    let relay_only = config.relay.is_some();
     let notifier = SystemNotifier::new(options.control.tuning(), options.control.input_activity());
     let shutdown = options.control.shutdown().clone();
     let mut runtime_capabilities = options.control.capabilities();
@@ -134,41 +137,12 @@ pub(crate) async fn run_host_runtime(
         .report(RuntimeEvent::Lifecycle(RuntimeLifecycle::Hosting));
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
-    let listener = tokio::select! {
-        result = tokio::net::TcpListener::bind(("0.0.0.0", options.pairing.port.unwrap_or(0))) => {
-            result.context("failed to bind TCP listener")?
-        }
+    let advertisement_shutdown = shutdown.child_token();
+    let (mut listener, mut advertisement_task) = tokio::select! {
+        result = Listener::start(&config, &options, advertisement_shutdown.clone()) => result?,
         signal_result = &mut ctrl_c => return finish_ctrl_c(signal_result),
         _ = shutdown.cancelled() => return Ok(()),
     };
-    let port = listener.local_addr()?.port();
-    let mut advertised_capabilities = options.control.capabilities();
-    let initial_capabilities = *advertised_capabilities.borrow_and_update();
-    let advertisement_details = Advertisement {
-        protocol_version: PROTOCOL_VERSION,
-        port,
-        device: device.clone(),
-        clipboard_mode: initial_capabilities.clipboard_mode,
-        audio_mode: initial_capabilities.audio_mode,
-        input_mode: initial_capabilities.input_mode,
-        instance_name: options.instance_name.clone(),
-    };
-    let advertisement = tokio::select! {
-        result = discovery::advertise(&advertisement_details, &options.discovery) => result?,
-        signal_result = &mut ctrl_c => return finish_ctrl_c(signal_result),
-        _ = shutdown.cancelled() => return Ok(()),
-    };
-    let advertisement_shutdown = CancellationToken::new();
-    let mut advertisement_task = tokio::spawn(run_advertisement_updates(
-        advertisement_details,
-        options.discovery.clone(),
-        advertised_capabilities,
-        options.control.tuning(),
-        advertisement,
-        advertisement_shutdown.clone(),
-    ));
-
-    print_host_ready(&device, &options, port);
 
     let preferred_active = config.preferred_active;
     let config = Arc::new(Mutex::new(config));
@@ -191,37 +165,14 @@ pub(crate) async fn run_host_runtime(
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
-                        let (mut socket, address) = accepted?;
-                        configure_session_socket(&socket)?;
-                        let mut first_byte = [0u8; 1];
-                        let is_input = matches!(
-                            time::timeout(Duration::from_millis(100), socket.peek(&mut first_byte)).await,
-                            Ok(Ok(1)) if first_byte[0] == b'S'
-                        );
-                        if is_input {
-                            match time::timeout(Duration::from_secs(1), input::read_input_preamble(&mut socket)).await {
-                                Ok(Ok(incoming_session_id)) => {
-                                    let connection = input::InputSocketConnection::new(
-                                        incoming_session_id,
-                                        socket,
-                                    );
-                                    if !input_routes.route(incoming_session_id, connection) {
-                                        tracing::warn!(
-                                            %address,
-                                            %incoming_session_id,
-                                            "输入辅助连接没有对应的会话路由, 已拒绝"
-                                        );
-                                    }
-                                }
-                                Ok(Err(error)) => {
-                                    tracing::warn!(%address, error = %error, "输入辅助连接前导验证失败");
-                                }
-                                Err(_) => {
-                                    tracing::warn!(%address, "输入辅助连接前导读取超时");
-                                }
+                        let (incoming, address) = accepted?;
+                        let mut socket = BufReader::new(match incoming {
+                            Incoming::Relay(tunnel) => ByteStream::new(tunnel.stream),
+                            Incoming::Lan(socket) => {
+                                let Some(socket) = listener::route_lan(socket, address, &input_routes).await else { continue; };
+                                ByteStream::new(socket)
                             }
-                            continue;
-                        }
+                        });
                         if sessions.len() >= MAX_HOST_SESSIONS {
                             tracing::warn!(
                                 %address,
@@ -236,7 +187,9 @@ pub(crate) async fn run_host_runtime(
                             &mut runtime_capabilities,
                             &mut runtime_tuning,
                         );
-                        let pairing_options = options.clone();
+                        let pairing_options = if relay_only {
+                            runtime_options_for_profile(&options, SessionCapabilityProfile::ClipboardOnly)
+                        } else { options.clone() };
                         let config_shared = Arc::clone(&config);
                         let throttle_shared = Arc::clone(&pairing_throttle);
                         let slot_shared = Arc::clone(&active_slot);
@@ -244,10 +197,9 @@ pub(crate) async fn run_host_runtime(
                         let events_tx = host_events_tx.clone();
                         let pairing_shutdown = pairing_shutdown.clone();
                         tokio::spawn(async move {
-                            let mut first_byte = [0u8; 1];
                             let is_tls =
-                                match time::timeout(Duration::from_secs(1), socket.peek(&mut first_byte)).await {
-                                    Ok(Ok(read)) if read >= 1 => first_byte[0] == 0x16,
+                                match time::timeout(Duration::from_secs(1), socket.fill_buf()).await {
+                                    Ok(Ok([first, ..])) => *first == 0x16,
                                     Ok(Ok(_)) => return,
                                     Ok(Err(error)) => {
                                         tracing::warn!(%address, error = %error, "读取连接首字节失败");
@@ -286,11 +238,15 @@ pub(crate) async fn run_host_runtime(
                                     &pairing_options, &reserver,
                                 )) => match result {
                                     Ok(result) => result,
-                                    Err(_) => Err(anyhow::anyhow!("LAN 应用认证超时")),
+                                    Err(_) => Err(anyhow::anyhow!("设备认证超时")),
                                 },
                             };
                             match result {
-                                Ok(Some((session, reservation))) => {
+                                Ok(Some((mut session, reservation))) => {
+                                    if relay_only {
+                                        session.remote_socket_addr = None;
+                                        session.capability_profile = SessionCapabilityProfile::ClipboardOnly;
+                                    }
                                     let _ = events_tx.send(HostEvent::PairingComplete {
                                         session: Box::new(session),
                                         reservation,
@@ -332,7 +288,13 @@ pub(crate) async fn run_host_runtime(
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                                     .preferred();
-                                let demote = reservation.claim();
+                                // 中转会话不使用输入或音频, 不能占用活跃槽并触发其他设备重连.
+                                let demote = if relay_only {
+                                    drop(reservation);
+                                    None
+                                } else {
+                                    reservation.claim()
+                                };
                                 let new_preferred = active_slot
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -428,6 +390,7 @@ pub(crate) async fn run_host_runtime(
                                 }
                             }
                             RuntimeCommand::SwitchActiveSession(device_id) => {
+                                if relay_only { continue; }
                                 let mut slot = active_slot
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -492,8 +455,8 @@ pub(crate) async fn run_host_runtime(
         } => result,
         result = &mut advertisement_task => {
             result
-                .context("发现信息更新任务异常结束")?
-                .context("发现信息更新失败")
+                .context("host 注册任务异常结束")?
+                .context("host 注册失败")
         },
         signal_result = &mut ctrl_c => finish_ctrl_c(signal_result),
         _ = shutdown.cancelled() => Ok(()),

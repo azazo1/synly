@@ -6,6 +6,12 @@ version = 10
 [device]
 device_name = "workstation"
 
+# 可选. 配置后 host 只接受中转连接, join 在目标填写 relay: 时使用中转.
+# [relay]
+# server_url = "https://relay.example.org"
+# group = "home"
+# bearer_token = "replace-with-a-random-token"
+
 [clipboard]
 max_file_bytes = 104857600
 max_cache_bytes = 536870912
