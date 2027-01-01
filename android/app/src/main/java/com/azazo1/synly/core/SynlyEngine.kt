@@ -234,18 +234,21 @@ object SynlyEngine {
             .onFailure { SynlyLog.e(TAG, "更新剪贴板模式失败", it) }
     }
 
-    fun sendClipboard(payload: ClipboardPayload): Boolean {
+    fun sendClipboard(payload: ClipboardPayload, expectedPeerId: String? = null): Boolean {
         if (payload.isEmpty()) return false
-        val result = runCatching {
-            val files = payload.files.map { FfiClipboardFile(it.name, it.bytes) }
-            handle?.sendClipboard(payload.text, payload.html, payload.imagePng, files)
+        // 在切换设备的同一把锁下确认收件设备并取得句柄, 不把旧草稿发到新连接.
+        val client = synchronized(this) {
+            val recipient = _uiState.value.sendRecipient ?: return false
+            if (expectedPeerId != null && expectedPeerId != recipient) return false
+            handle ?: return false
         }
-        return result
-            .onFailure { SynlyLog.e(TAG, "发送剪贴板失败", it) }
-            .isSuccess && handle != null
+        return runCatching {
+            val files = payload.files.map { FfiClipboardFile(it.name, it.bytes) }
+            client.sendClipboard(payload.text, payload.html, payload.imagePng, files)
+        }.onFailure { SynlyLog.e(TAG, "发送剪贴板失败", it) }.isSuccess
     }
 
-    fun canSend(): Boolean = _uiState.value.canSend
+    fun canSend(): Boolean = _uiState.value.sendRecipient != null
 
     fun publishMessage(message: String) {
         _uiState.update { it.copy(lastMessage = message) }
@@ -267,11 +270,15 @@ object SynlyEngine {
 
     fun discoverRelay(relay: RelayTarget) = browseRelayHosts(FfiRelayConfig(relay.serverUrl, relay.bearerToken))
 
+    fun wouldDisconnectRelay(relay: RelayTarget?, enabled: Boolean): Boolean {
+        val active = currentTarget?.relay ?: return false
+        return !enabled || active != relay
+    }
+
     @Synchronized
     fun configureRelay(context: Context, relay: RelayTarget?, enabled: Boolean): Boolean {
-        val active = currentTarget?.relay
         SettingsStore.saveRelay(context, relay, enabled)
-        if (active != null && (!enabled || active != relay)) {
+        if (wouldDisconnectRelay(relay, enabled)) {
             stop()
             return true
         }
@@ -375,6 +382,7 @@ object SynlyEngine {
                 _uiState.update {
                     it.copy(
                         state = FfiClientState.CONNECTED,
+                        peerDeviceId = event.remote.deviceId,
                         targetName = event.remote.deviceName.takeIf(String::isNotBlank) ?: it.targetName,
                         pinRequest = null,
                         lastMessage = null,

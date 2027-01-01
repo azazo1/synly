@@ -47,6 +47,8 @@ private val night = darkColorScheme(
 fun MainScreen(ui: SynlyUiState) {
     val context = LocalContext.current
     var page by rememberSaveable { mutableStateOf(Page.HOME) }
+    // 切换到设置页时保留草稿, 更换电脑时丢弃, 不写入系统状态快照.
+    val textDraft = remember(ui.peerDeviceId) { TextDraft() }
     val back: () -> Unit = { page = if (page == Page.LOGS) Page.SETTINGS else Page.HOME }
     val disconnect: () -> Unit = {
         SynlyEngine.disconnect(context)
@@ -85,6 +87,7 @@ fun MainScreen(ui: SynlyUiState) {
                         )
                         ui.state == FfiClientState.CONNECTED -> ConnectedDevice(
                             ui = ui,
+                            textDraft = textDraft,
                             onSwitch = { page = Page.DEVICES },
                             onDisconnect = disconnect,
                         )
@@ -125,7 +128,12 @@ private fun ConnectionProgress(ui: SynlyUiState, onCancel: () -> Unit) {
 }
 
 @Composable
-private fun ConnectedDevice(ui: SynlyUiState, onSwitch: () -> Unit, onDisconnect: () -> Unit) {
+private fun ConnectedDevice(
+    ui: SynlyUiState,
+    textDraft: TextDraft,
+    onSwitch: () -> Unit,
+    onDisconnect: () -> Unit,
+) {
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     var mode by remember { mutableStateOf(SettingsStore.load(context).clipboardMode) }
@@ -184,6 +192,7 @@ private fun ConnectedDevice(ui: SynlyUiState, onSwitch: () -> Unit, onDisconnect
                     }) { Text(stringResource(R.string.main_action_capture_photo)) }
                 }
             }
+            ui.sendRecipient?.let { peer -> TextSender(peer, textDraft) }
         } else {
             Text(when (mode) {
                 FfiClipboardMode.OFF -> "本机已关闭剪贴板同步. 修改同步方向即可恢复."

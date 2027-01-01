@@ -12,6 +12,7 @@ data class PinRequest(
 
 data class SynlyUiState(
     val state: FfiClientState? = null,
+    val peerDeviceId: String? = null,
     val targetName: String? = null,
     val directEndpoint: String? = null,
     val pinRequest: PinRequest? = null,
@@ -23,6 +24,9 @@ data class SynlyUiState(
 ) {
     // 地址只来自本次直连的 socket, 不能从候选列表或历史连接推断.
     val targetLabel: String? get() = targetName ?: directEndpoint
+
+    internal val sendRecipient: String?
+        get() = peerDeviceId?.takeIf { it.isNotBlank() && state == FfiClientState.CONNECTED && canSend }
 
     internal fun withConnectionState(next: FfiClientState) = copy(
         state = next,

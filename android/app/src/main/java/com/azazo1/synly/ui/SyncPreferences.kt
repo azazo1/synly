@@ -47,7 +47,7 @@ internal fun SettingRow(title: String, value: String? = null, onClick: () -> Uni
 }
 
 @Composable
-internal fun SettingsGroup(title: String, content: @Composable () -> Unit) {
+internal fun SettingsGroup(title: String, summary: String? = null, content: @Composable () -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     Column {
         Row(
@@ -56,7 +56,12 @@ internal fun SettingsGroup(title: String, content: @Composable () -> Unit) {
             }.heightIn(min = 56.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                if (summary != null && !expanded) {
+                    Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
             Icon(if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown, contentDescription = null)
         }
         if (expanded) content()

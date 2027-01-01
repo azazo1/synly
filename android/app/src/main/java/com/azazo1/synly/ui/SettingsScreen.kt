@@ -63,7 +63,11 @@ fun SettingsScreen(onBack: () -> Unit, onOpenLogs: () -> Unit) {
     val context = LocalContext.current
     var settings by remember { mutableStateOf(SettingsStore.load(context)) }
     var trustedDevices by remember { mutableStateOf(TrustedDeviceStore.list(context)) }
-    var showToken by remember { mutableStateOf(false) }
+    // 滚动或收起分组不会丢失草稿. 凭据仅留在内存中, 不写入可恢复的界面状态.
+    val savedLnd = DiscoveryDraft.lnd(settings)
+    val savedRelay = DiscoveryDraft.relay(settings)
+    var lnd by remember(savedLnd) { mutableStateOf(savedLnd) }
+    var relay by remember(savedRelay) { mutableStateOf(savedRelay) }
     var busy by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var cacheStatus by remember { mutableStateOf<String?>(null) }
@@ -244,94 +248,23 @@ fun SettingsScreen(onBack: () -> Unit, onOpenLogs: () -> Unit) {
             }
 
             item {
-                RelaySettings(settings) { relay, enabled ->
-                    if (SynlyEngine.configureRelay(context, relay, enabled)) ClipboardSyncService.stop(context)
-                    settings = SettingsStore.load(context)
+                DiscoverySettings(savedLnd, lnd, onEdit = { lnd = it }, onSave = {
+                    settings = it.applyLnd(settings)
+                    SettingsStore.savePreferences(context, settings)
+                }) {
+                    DiscoverySwitch("mDNS 发现", settings.mdnsEnabled) {
+                        settings = settings.copy(mdnsEnabled = it)
+                        SettingsStore.savePreferences(context, settings)
+                    }
                 }
             }
             item {
-                SettingsGroup("直连设备发现") {
-                    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("mDNS 发现", modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = settings.mdnsEnabled,
-                                onCheckedChange = {
-                                    settings = settings.copy(mdnsEnabled = it)
-                                    SettingsStore.savePreferences(context, settings)
-                                },
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("LND 发现", modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = settings.lndEnabled,
-                                onCheckedChange = {
-                                    settings = settings.copy(lndEnabled = it)
-                                    SettingsStore.savePreferences(context, settings)
-                                },
-                            )
-                        }
-                        if (!settings.lndEnabled) return@Column
-                        OutlinedTextField(
-                            value = settings.lndServerUrl.orEmpty(),
-                            onValueChange = {
-                                settings = settings.copy(lndServerUrl = it.takeIf(String::isNotBlank))
-                                SettingsStore.savePreferences(context, settings)
-                            },
-                            label = { Text("LND 服务器地址") },
-                            singleLine = true,
-                            enabled = settings.lndEnabled,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = settings.lndBearerToken.orEmpty(),
-                            onValueChange = {
-                                settings = settings.copy(lndBearerToken = it.takeIf(String::isNotBlank))
-                                SettingsStore.savePreferences(context, settings)
-                            },
-                            label = { Text("LND Bearer Token") },
-                            singleLine = true,
-                            enabled = settings.lndEnabled,
-                            visualTransformation = if (showToken) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            trailingIcon = {
-                                IconButton(onClick = { showToken = !showToken }) {
-                                    Icon(
-                                        imageVector = if (showToken) {
-                                            EyeOffIcon
-                                        } else {
-                                            EyeIcon
-                                        },
-                                        contentDescription = if (showToken) "隐藏 Token" else "显示 Token",
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = settings.lndDiscoveryDomain.orEmpty(),
-                            onValueChange = {
-                                settings = settings.copy(lndDiscoveryDomain = it.takeIf(String::isNotBlank))
-                                SettingsStore.savePreferences(context, settings)
-                            },
-                            label = { Text("LND Discovery Domain") },
-                            singleLine = true,
-                            enabled = settings.lndEnabled,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                DiscoverySettings(savedRelay, relay, onEdit = { relay = it }, onSave = {
+                    if (SynlyEngine.configureRelay(context, it.relayTarget(), it.enabled)) {
+                        ClipboardSyncService.stop(context)
                     }
-                }
+                    settings = SettingsStore.load(context)
+                })
             }
 
             item {
@@ -520,6 +453,28 @@ private fun PreviewLine(label: String, value: String) {
     Text(
         text = "$label: $value",
         style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+@Composable
+internal fun TokenField(value: String, label: String, onChange: (String) -> Unit) {
+    var visible by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = {
+            IconButton(onClick = { visible = !visible }) {
+                Icon(
+                    imageVector = if (visible) EyeOffIcon else EyeIcon,
+                    contentDescription = if (visible) "隐藏 Token" else "显示 Token",
+                )
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
     )
 }
 

@@ -15,6 +15,10 @@
     <string name="main_action_pick_file">发送文件</string>
     <string name="main_action_capture_photo">拍照</string>
     <string name="main_action_send_clipboard">发送剪贴板</string>
+    <string name="main_text_label">输入文本</string>
+    <string name="main_action_send_text">发送文本</string>
+    <string name="send_text_queued">文本已加入发送队列</string>
+    <string name="send_text_failed">文本发送失败, 请检查连接和同步方向</string>
     <string name="cache_clear">清理缓存</string>
     <string name="cache_clear_done">已清理 %1$d 个文件, 共 %2$s</string>
     <string name="cache_clear_failed">清理失败: %1$s</string>
