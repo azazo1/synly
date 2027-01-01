@@ -91,6 +91,10 @@ pub enum ClientEvent {
         remote_address: Option<Ipv4Addr>,
         remote_port: Option<u16>,
     },
+    ClipboardDirectionsChanged {
+        client_to_host: bool,
+        host_to_client: bool,
+    },
     ClipboardReceived(ClipboardPayload),
     ClipboardDelivery { delivery_id: Uuid, payload: ClipboardPayload },
     Disconnected {
@@ -908,10 +912,20 @@ async fn run_session(
     }
 
     let mut running = true;
+    let mut reported_directions = (can_send, can_receive);
     while running {
         let local_clipboard = capability_state.effective_local().clipboard_mode;
         let remote_clipboard = capability_state.effective_remote().clipboard_mode;
-        frame_tx.set_clipboard_enabled(local_clipboard.can_send() && remote_clipboard.can_receive());
+        let client_to_host = local_clipboard.can_send() && remote_clipboard.can_receive();
+        let host_to_client = local_clipboard.can_receive() && remote_clipboard.can_send();
+        frame_tx.set_clipboard_enabled(client_to_host);
+        if reported_directions != (client_to_host, host_to_client) {
+            reported_directions = (client_to_host, host_to_client);
+            listener.on_event(ClientEvent::ClipboardDirectionsChanged {
+                client_to_host,
+                host_to_client,
+            });
+        }
         tokio::select! {
             command = commands.recv() => {
                 match command {
@@ -1235,6 +1249,12 @@ mod tests {
             assert_eq!(*sent.payload, outbound); assert_eq!(sent.stamp.sequence, 1);
             frame_tx.send_and_flush(Frame::Control(ControlMessage::ClipboardApplied { stamp: sent.stamp })).await.unwrap();
             assert!(tokio::time::timeout(std::time::Duration::from_millis(20), frames.recv()).await.is_err());
+            // 在线切换到仅接收时, 不需要重新连接或等待对端 ACK 即可撤下发送入口.
+            peer_commands_tx.send(super::ClientCommand::SetClipboardMode(ClipboardMode::Receive)).unwrap();
+            assert!(matches!(events_rx.recv().await, Some(super::ClientEvent::ClipboardDirectionsChanged {
+                client_to_host: false,
+                host_to_client: true,
+            })));
             frame_tx.send_and_flush(Frame::Control(ControlMessage::Goodbye)).await.unwrap();
             // 保持连接到客户端读到 Goodbye.
             finished_rx.await.unwrap();

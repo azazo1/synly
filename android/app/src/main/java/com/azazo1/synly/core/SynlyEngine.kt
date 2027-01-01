@@ -115,6 +115,8 @@ object SynlyEngine {
                 lastMessage = null,
                 targetLabel = targetLabel(context, target),
                 pinRequest = null,
+                lastReceivedText = null,
+                lastReceivedImagePng = null,
                 canSend = false,
                 canReceive = false,
             )
@@ -220,22 +222,26 @@ object SynlyEngine {
                 connectedDevice = null,
                 targetLabel = null,
                 pinRequest = null,
+                lastMessage = null,
+                lastReceivedText = null,
+                lastReceivedImagePng = null,
                 canSend = false,
                 canReceive = false,
             )
         }
     }
 
-    fun submitPin(pin: String) {
+    @Synchronized
+    fun submitPin(requestId: String, pin: String) {
+        if (_uiState.value.pinRequest?.requestId != requestId) return
         runCatching { handle?.submitPin(pin) }
+            .onSuccess { _uiState.update { it.copy(pinRequest = null) } }
             .onFailure { SynlyLog.e(TAG, "提交 PIN 失败", it) }
     }
 
-    fun cancelPin() {
-        runCatching { handle?.cancelPin() }
-    }
-
-    fun setClipboardMode(mode: FfiClipboardMode) {
+    @Synchronized
+    fun updateClipboardMode(context: Context, mode: FfiClipboardMode) {
+        SettingsStore.save(context, SettingsStore.load(context).copy(clipboardMode = mode))
         runCatching { handle?.setClipboardMode(mode) }
             .onFailure { SynlyLog.e(TAG, "更新剪贴板模式失败", it) }
     }
@@ -255,10 +261,6 @@ object SynlyEngine {
 
     fun publishMessage(message: String) {
         _uiState.update { it.copy(lastMessage = message) }
-    }
-
-    fun dismissPinRequest() {
-        _uiState.update { it.copy(pinRequest = null) }
     }
 
     fun refreshTrustedDevices(context: Context) {
@@ -377,6 +379,10 @@ object SynlyEngine {
                 }
             }
 
+            is FfiClientEvent.ClipboardDirectionsChanged -> {
+                _uiState.update { it.copy(canSend = event.clientToHost, canReceive = event.hostToClient) }
+            }
+
             is FfiClientEvent.ClipboardReceived -> {
                 val payload = ClipboardPayload(
                     text = event.text,
@@ -424,7 +430,8 @@ object SynlyEngine {
             is FfiClientEvent.Disconnected -> {
                 _uiState.update {
                     it.copy(
-                        state = null,
+                        state = FfiClientState.RECONNECTING,
+                        lastMessage = event.message,
                         connectedDevice = null,
                         pinRequest = null,
                         canSend = false,

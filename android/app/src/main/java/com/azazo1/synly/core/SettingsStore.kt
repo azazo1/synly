@@ -22,12 +22,6 @@ data class SynlySettings(
     val recentTargets: List<SynlyTarget> = emptyList(),
 )
 
-data class SynlyTarget(
-    val addresses: List<String>,
-    val port: Int,
-    val peerDeviceId: String? = null,
-)
-
 object SettingsStore {
     private const val PREFS = "synly_settings"
     private const val MAX_RECENT_TARGETS = 8
@@ -69,13 +63,13 @@ object SettingsStore {
         )
     }
 
-    fun save(context: Context, settings: SynlySettings) {
-        val lastTarget = settings.lastTarget?.let(::targetJson)
-        val recentTargets = JSONArray()
-        settings.recentTargets
-            .distinct()
-            .take(MAX_RECENT_TARGETS)
-            .forEach { recentTargets.put(targetJson(it)) }
+    // 编辑设置期间可能刚好完成配对, 不用页面打开时的旧快照覆盖连接记录.
+    fun savePreferences(context: Context, settings: SynlySettings) {
+        preferencesEditor(context, settings).apply()
+        ClipboardCache.prune(context)
+    }
+
+    private fun preferencesEditor(context: Context, settings: SynlySettings) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString("clipboard_mode", settings.clipboardMode.name)
@@ -88,6 +82,15 @@ object SettingsStore {
             .putLong("max_clipboard_cache_bytes", settings.maxClipboardCacheBytes)
             .putString("device_name", settings.deviceName)
             .putBoolean("auto_reconnect", settings.autoReconnect)
+
+    fun save(context: Context, settings: SynlySettings) {
+        val lastTarget = settings.lastTarget?.let(::targetJson)
+        val recentTargets = JSONArray()
+        settings.recentTargets
+            .distinct()
+            .take(MAX_RECENT_TARGETS)
+            .forEach { recentTargets.put(targetJson(it)) }
+        preferencesEditor(context, settings)
             .putString("last_target", lastTarget?.toString().orEmpty())
             .putString("recent_targets", recentTargets.toString())
             .apply()

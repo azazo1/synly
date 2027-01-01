@@ -16,7 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,7 +58,7 @@ import kotlinx.coroutines.withContext
 import uniffi.synly_core.formatHumanBytes
 
 @Composable
-fun SettingsScreen(onBack: () -> Unit) {
+fun SettingsScreen(onBack: () -> Unit, onOpenLogs: () -> Unit) {
     val context = LocalContext.current
     var settings by remember { mutableStateOf(SettingsStore.load(context)) }
     var trustedDevices by remember { mutableStateOf(TrustedDeviceStore.list(context)) }
@@ -160,7 +160,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 .fillMaxSize()
                 .padding(padding)
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             item {
                 Row(
@@ -174,40 +174,36 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }
             }
 
+            item { SyncPreferences(settings) { settings = it } }
             item {
-                Card {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text("自动重连", style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    "启动后自动连接上次连接的设备",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                            Switch(
-                                checked = settings.autoReconnect,
-                                onCheckedChange = {
-                                    settings = settings.copy(autoReconnect = it)
-                                    SettingsStore.save(context, settings)
-                                },
-                            )
-                        }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("自动重连", style = MaterialTheme.typography.titleMedium)
+                        Text("启动时连接上次使用的电脑", style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    Switch(
+                        checked = settings.autoReconnect,
+                        onCheckedChange = {
+                            settings = settings.copy(autoReconnect = it)
+                            SettingsStore.savePreferences(context, settings)
+                        },
+                    )
                 }
             }
 
+            item { HorizontalDivider() }
             item {
-                Card {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsGroup("剪贴板大小与缓存") {
+                    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         ByteSizeField(
                             valueBytes = settings.maxClipboardBytes,
                             onCommit = { bytes ->
                                 settings = settings.copy(maxClipboardBytes = bytes)
-                                SettingsStore.save(context, settings)
+                                SettingsStore.savePreferences(context, settings)
                             },
                             label = "剪贴板大小上限",
                             minBytes = 1,
@@ -217,7 +213,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                             valueBytes = settings.maxClipboardCacheBytes,
                             onCommit = { bytes ->
                                 settings = settings.copy(maxClipboardCacheBytes = bytes)
-                                SettingsStore.save(context, settings)
+                                SettingsStore.savePreferences(context, settings)
                             },
                             label = "剪贴板缓存上限",
                             minBytes = 1,
@@ -261,8 +257,8 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
 
             item {
-                Card {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsGroup("设备发现") {
+                    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -272,7 +268,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                                 checked = settings.mdnsEnabled,
                                 onCheckedChange = {
                                     settings = settings.copy(mdnsEnabled = it)
-                                    SettingsStore.save(context, settings)
+                                    SettingsStore.savePreferences(context, settings)
                                 },
                             )
                         }
@@ -285,16 +281,16 @@ fun SettingsScreen(onBack: () -> Unit) {
                                 checked = settings.lndEnabled,
                                 onCheckedChange = {
                                     settings = settings.copy(lndEnabled = it)
-                                    SettingsStore.save(context, settings)
+                                    SettingsStore.savePreferences(context, settings)
                                 },
                             )
                         }
-                        Text("LND 配置", style = MaterialTheme.typography.titleSmall)
+                        if (!settings.lndEnabled) return@Column
                         OutlinedTextField(
                             value = settings.lndServerUrl.orEmpty(),
                             onValueChange = {
                                 settings = settings.copy(lndServerUrl = it.takeIf(String::isNotBlank))
-                                SettingsStore.save(context, settings)
+                                SettingsStore.savePreferences(context, settings)
                             },
                             label = { Text("LND 服务器地址") },
                             singleLine = true,
@@ -305,7 +301,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                             value = settings.lndBearerToken.orEmpty(),
                             onValueChange = {
                                 settings = settings.copy(lndBearerToken = it.takeIf(String::isNotBlank))
-                                SettingsStore.save(context, settings)
+                                SettingsStore.savePreferences(context, settings)
                             },
                             label = { Text("LND Bearer Token") },
                             singleLine = true,
@@ -334,7 +330,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                             value = settings.lndDiscoveryDomain.orEmpty(),
                             onValueChange = {
                                 settings = settings.copy(lndDiscoveryDomain = it.takeIf(String::isNotBlank))
-                                SettingsStore.save(context, settings)
+                                SettingsStore.savePreferences(context, settings)
                             },
                             label = { Text("LND Discovery Domain") },
                             singleLine = true,
@@ -346,9 +342,8 @@ fun SettingsScreen(onBack: () -> Unit) {
             }
 
             item {
-                Card {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("配置导入导出", style = MaterialTheme.typography.titleSmall)
+                SettingsGroup("配置导入导出") {
+                    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             "导出文件包含本机身份私钥和 LND Token, 请妥善保管",
                             style = MaterialTheme.typography.bodySmall,
@@ -404,9 +399,8 @@ fun SettingsScreen(onBack: () -> Unit) {
 
             if (trustedDevices.isNotEmpty()) {
                 item {
-                    Card {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("可信设备")
+                    SettingsGroup("可信设备 (${trustedDevices.size})") {
+                        Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             trustedDevices.forEach { device ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -430,17 +424,9 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }
             }
 
-            item {
-                Card {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("关于", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "Synly ${SynlyEngine.buildVersion()}",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-            }
+            item { HorizontalDivider() }
+            item { SettingRow("运行日志", onClick = onOpenLogs) }
+            item { Text("Synly ${SynlyEngine.buildVersion()}", style = MaterialTheme.typography.bodySmall) }
         }
     }
 
@@ -505,7 +491,7 @@ private fun ConfigImportPreview(backup: ConfigBackup.Backup) {
     ) {
         Text("将覆盖当前设置, 身份和可信设备", style = MaterialTheme.typography.bodySmall)
         PreviewLine("设备名称", settings.deviceName)
-        PreviewLine("剪贴板模式", settings.clipboardMode.name)
+        PreviewLine("剪贴板模式", settings.clipboardMode.label())
         PreviewLine(
             "剪贴板大小上限",
             formatHumanBytes(settings.maxClipboardBytes.toULong()),

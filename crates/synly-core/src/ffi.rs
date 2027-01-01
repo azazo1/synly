@@ -358,6 +358,10 @@ pub enum FfiClientEvent {
         remote_address: Option<String>,
         remote_port: Option<u16>,
     },
+    ClipboardDirectionsChanged {
+        client_to_host: bool,
+        host_to_client: bool,
+    },
     ClipboardReceived {
         delivery_id: Option<String>,
         text: Option<String>,
@@ -406,6 +410,13 @@ impl From<client::ClientEvent> for FfiClientEvent {
                 remote_capabilities_summary: remote_capabilities.summary_lines().join(" | "),
                 remote_address: remote_address.map(|address| address.to_string()),
                 remote_port,
+            },
+            client::ClientEvent::ClipboardDirectionsChanged {
+                client_to_host,
+                host_to_client,
+            } => Self::ClipboardDirectionsChanged {
+                client_to_host,
+                host_to_client,
             },
             client::ClientEvent::ClipboardDelivery { delivery_id, payload } => Self::ClipboardReceived {
                 delivery_id: Some(delivery_id.to_string()), text: payload.text, html: payload.html,

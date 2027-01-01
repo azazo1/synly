@@ -698,6 +698,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_synly_core_checksum_method_fficlienthandle_cancel_pin(
     ): Int
+    external fun uniffi_synly_core_checksum_method_fficlienthandle_confirm_clipboard(
+    ): Int
     external fun uniffi_synly_core_checksum_method_fficlienthandle_send_clipboard(
     ): Int
     external fun uniffi_synly_core_checksum_method_fficlienthandle_set_clipboard_mode(
@@ -739,6 +741,8 @@ internal object UniffiLib {
     external fun uniffi_synly_core_fn_free_fficlienthandle(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_synly_core_fn_method_fficlienthandle_cancel_pin(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_synly_core_fn_method_fficlienthandle_confirm_clipboard(`ptr`: Long,`deliveryId`: RustBuffer.ByValue,`success`: Byte,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
     external fun uniffi_synly_core_fn_method_fficlienthandle_send_clipboard(`ptr`: Long,`text`: RustBuffer.ByValue,`html`: RustBuffer.ByValue,`imagePng`: RustBuffer.ByValue,`files`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -894,7 +898,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_synly_core_checksum_func_browse_devices() != 31689) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_synly_core_checksum_func_build_version() != 14128) {
+    if (lib.uniffi_synly_core_checksum_func_build_version() != 25840) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_synly_core_checksum_func_format_human_bytes() != 46935) {
@@ -916,6 +920,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_synly_core_checksum_method_fficlienthandle_cancel_pin() != 20967) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_synly_core_checksum_method_fficlienthandle_confirm_clipboard() != 53437) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_synly_core_checksum_method_fficlienthandle_send_clipboard() != 6615) {
@@ -1402,6 +1409,8 @@ public interface FfiClientHandleInterface {
     
     fun `cancelPin`()
     
+    fun `confirmClipboard`(`deliveryId`: kotlin.String, `success`: kotlin.Boolean)
+
     fun `sendClipboard`(`text`: kotlin.String?, `html`: kotlin.String?, `imagePng`: kotlin.ByteArray?, `files`: List<FfiClipboardFile>)
     
     fun `setClipboardMode`(`mode`: FfiClipboardMode)
@@ -1527,6 +1536,16 @@ open class FfiClientHandle: Disposable, AutoCloseable, FfiClientHandleInterface
     
 
     
+    @Throws(FfiException::class)override fun `confirmClipboard`(`deliveryId`: kotlin.String, `success`: kotlin.Boolean)
+        =
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_synly_core_fn_method_fficlienthandle_confirm_clipboard(
+        it,
+        FfiConverterString.lower(`deliveryId`),FfiConverterBoolean.lower(`success`),_status)
+}
+    }
+
     @Throws(FfiException::class)override fun `sendClipboard`(`text`: kotlin.String?, `html`: kotlin.String?, `imagePng`: kotlin.ByteArray?, `files`: List<FfiClipboardFile>)
         = 
     callWithHandle {
@@ -2125,7 +2144,16 @@ sealed class FfiClientEvent {
         companion object
     }
     
+    data class ClipboardDirectionsChanged(
+        val `clientToHost`: kotlin.Boolean,
+        val `hostToClient`: kotlin.Boolean) : FfiClientEvent()
+
+    {
+        companion object
+    }
+
     data class ClipboardReceived(
+        val `deliveryId`: kotlin.String?,
         val `text`: kotlin.String?, 
         val `html`: kotlin.String?, 
         val `imagePng`: kotlin.ByteArray?, 
@@ -2192,16 +2220,21 @@ public object FfiConverterTypeFfiClientEvent : FfiConverterRustBuffer<FfiClientE
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalUShort.read(buf),
                 )
-            5 -> FfiClientEvent.ClipboardReceived(
+            5 -> FfiClientEvent.ClipboardDirectionsChanged(
+                FfiConverterBoolean.read(buf),
+                FfiConverterBoolean.read(buf),
+                )
+            6 -> FfiClientEvent.ClipboardReceived(
+                FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalString.read(buf),
                 FfiConverterOptionalByteArray.read(buf),
                 FfiConverterSequenceTypeFfiClipboardFile.read(buf),
                 )
-            6 -> FfiClientEvent.Disconnected(
+            7 -> FfiClientEvent.Disconnected(
                 FfiConverterString.read(buf),
                 )
-            7 -> FfiClientEvent.TrustEstablished(
+            8 -> FfiClientEvent.TrustEstablished(
                 FfiConverterTypeFfiDeviceIdentity.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -2246,10 +2279,19 @@ public object FfiConverterTypeFfiClientEvent : FfiConverterRustBuffer<FfiClientE
                 + FfiConverterOptionalUShort.allocationSize(value.`remotePort`)
             )
         }
+        is FfiClientEvent.ClipboardDirectionsChanged -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterBoolean.allocationSize(value.`clientToHost`)
+                + FfiConverterBoolean.allocationSize(value.`hostToClient`)
+            )
+        }
         is FfiClientEvent.ClipboardReceived -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
+                + FfiConverterOptionalString.allocationSize(value.`deliveryId`)
                 + FfiConverterOptionalString.allocationSize(value.`text`)
                 + FfiConverterOptionalString.allocationSize(value.`html`)
                 + FfiConverterOptionalByteArray.allocationSize(value.`imagePng`)
@@ -2303,8 +2345,15 @@ public object FfiConverterTypeFfiClientEvent : FfiConverterRustBuffer<FfiClientE
                 FfiConverterOptionalUShort.write(value.`remotePort`, buf)
                 Unit
             }
-            is FfiClientEvent.ClipboardReceived -> {
+            is FfiClientEvent.ClipboardDirectionsChanged -> {
                 buf.putInt(5)
+                FfiConverterBoolean.write(value.`clientToHost`, buf)
+                FfiConverterBoolean.write(value.`hostToClient`, buf)
+                Unit
+            }
+            is FfiClientEvent.ClipboardReceived -> {
+                buf.putInt(6)
+                FfiConverterOptionalString.write(value.`deliveryId`, buf)
                 FfiConverterOptionalString.write(value.`text`, buf)
                 FfiConverterOptionalString.write(value.`html`, buf)
                 FfiConverterOptionalByteArray.write(value.`imagePng`, buf)
@@ -2312,12 +2361,12 @@ public object FfiConverterTypeFfiClientEvent : FfiConverterRustBuffer<FfiClientE
                 Unit
             }
             is FfiClientEvent.Disconnected -> {
-                buf.putInt(6)
+                buf.putInt(7)
                 FfiConverterString.write(value.`message`, buf)
                 Unit
             }
             is FfiClientEvent.TrustEstablished -> {
-                buf.putInt(7)
+                buf.putInt(8)
                 FfiConverterTypeFfiDeviceIdentity.write(value.`device`, buf)
                 Unit
             }
@@ -2849,7 +2898,7 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
     
 
         /**
-         * 当前构建版本号, 由 build.rs 根据最近版本 tag 与工作区状态自动生成.
+         * 当前构建版本号. 日常为 `dev-build`, 发布构建由 `scripts/build-version.sh` 或 CI 注入.
          */ fun `buildVersion`(): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
@@ -2924,5 +2973,4 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
     )
     }
     
-
 

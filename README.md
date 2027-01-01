@@ -156,7 +156,14 @@ tar -xzf synly-<version>-linux-<arch>-setup.tar.gz
 
 ### Android
 
-Android 端是剪贴板同步客户端, 支持通过局域网主动连接桌面 host. 它复用 `crates/synly-core` 的协议与加密实现, 通过 uniffi 生成 Kotlin 绑定, UI 使用 Jetpack Compose. Android 10+ 限制后台应用读取剪贴板, 因此发送剪贴板必须由用户主动触发: 首页快速发送按钮或通知栏操作会通过透明的 `ClipboardReadActivity` 短暂抢占前台焦点完成读取, 读取后立即发送并关闭界面; 应用不会在剪贴板内容变化时自动读取和发送. 前台服务持有网络会话并负责重连.
+Android 端通过局域网连接桌面 host, 复用 `crates/synly-core` 的协议与加密实现, 通过 UniFFI 生成 Kotlin 绑定, UI 使用 Jetpack Compose.
+
+1. 打开电脑上的 Synly 主机端. 手机会自动查找同一网络的设备, 也可以点最近连接的电脑或手动输入 `IPv4:端口`.
+2. 首次配对时, 核对双方指纹后在手机输入电脑显示的 6 位 PIN. 保存信任后使用长期 mTLS 重连.
+3. 在首页或通知栏点 "发送剪贴板", 也可以发送文件或拍照. 只有双方允许手机发送时才显示这些入口. 点击 "同步方向" 调整本机收发设置.
+4. 在 "管理连接" 中切换电脑, 重连或断开. 本机名称, 后台运行, 设备发现和运行日志在设置中.
+
+Android 10+ 限制后台读取剪贴板. 应用只在手动触发时通过透明的 `ClipboardReadActivity` 读取并发送, 不会在剪贴板变化时自动读取. 前台服务持有网络会话并负责重连.
 
 Android 同步范围为文本, HTML, PNG 图片与受大小限制的文件, 不提供 RTF. 图片和接收文件通过 FileProvider 提供 content URI. Android 12 及以上每次读取剪贴板时系统可能显示提示, 这是平台行为.
 
@@ -181,7 +188,7 @@ just android-build release
 
 如果存在 `secrets/synly-signing.env`, `just android-build` 会自动加载其中的签名配置并构建签名 release APK.
 
-也可以使用 Android Studio 打开 `android/` 目录; 新 FFI 类型需要先重新生成绑定. 局域网首次配对时, 在桌面端确认 PIN 与指纹, 手机端输入同一 PIN 并核对指纹. 保存信任后使用长期 mTLS 重连.
+也可以使用 Android Studio 打开 `android/` 目录; 新 FFI 类型需要先重新生成绑定.
 
 ## GUI 使用
 

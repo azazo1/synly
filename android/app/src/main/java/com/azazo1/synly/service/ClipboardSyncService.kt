@@ -20,6 +20,7 @@ import com.azazo1.synly.MainActivity
 import com.azazo1.synly.R
 import com.azazo1.synly.core.SynlyEngine
 import com.azazo1.synly.core.SynlyLog
+import com.azazo1.synly.core.SynlyUiState
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +29,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.synly_core.FfiClientState
@@ -77,9 +80,6 @@ class ClipboardSyncService : android.app.Service() {
     private var wifiExitJob: Job? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var lastNotificationState: FfiClientState? = null
-    private var lastNotificationDevice: String? = null
-    private var lastNotificationTarget: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -92,27 +92,17 @@ class ClipboardSyncService : android.app.Service() {
         val currentUi = SynlyEngine.uiState.value
         startForeground(
             NOTIFICATION_ID,
-            buildNotification(currentUi.state, currentUi.connectedDevice, currentUi.targetLabel),
+            buildNotification(currentUi),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
         acquireMulticastLock()
         monitorWifiAvailability()
         if (notificationJob == null) {
             notificationJob = scope.launch {
-                SynlyEngine.uiState.collect { ui ->
-                    val state = ui.state
-                    val device = ui.connectedDevice
-                    val target = ui.targetLabel
-                    if (state != lastNotificationState ||
-                        device != lastNotificationDevice ||
-                        target != lastNotificationTarget
-                    ) {
-                        lastNotificationState = state
-                        lastNotificationDevice = device
-                        lastNotificationTarget = target
-                        showNotification(state, device, target)
-                    }
-                }
+                SynlyEngine.uiState
+                    .map { Triple(it.state, it.targetLabel, it.canSend) }
+                    .distinctUntilChanged()
+                    .collect { showNotification() }
             }
         }
         scheduleNotificationRefresh()
@@ -145,66 +135,44 @@ class ClipboardSyncService : android.app.Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(
-        state: FfiClientState?,
-        connectedDevice: String?,
-        targetLabel: String?,
-    ): Notification {
+    private fun buildNotification(ui: SynlyUiState): Notification {
         val openAppPending = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        val pickFilePending = notificationAction(
-            1,
-            ClipboardSendActivity.ACTION_PICK_FILE,
-        )
-        val capturePhotoPending = notificationAction(
-            2,
-            ClipboardSendActivity.ACTION_CAPTURE_PHOTO,
-        )
-        val sendClipboardPending = PendingIntent.getActivity(
-            this,
-            3,
-            Intent(this, ClipboardReadActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val target = targetLabel ?: getString(R.string.sync_notification_unknown)
-        val statusText = when (state) {
+        val target = ui.targetLabel ?: getString(R.string.sync_notification_unknown)
+        val statusText = when (ui.state) {
             FfiClientState.CONNECTING -> getString(R.string.sync_notification_connecting, target)
             FfiClientState.PAIRING -> getString(R.string.sync_notification_pairing)
             FfiClientState.CONNECTED ->
-                getString(R.string.sync_notification_connected, connectedDevice.orEmpty())
+                getString(R.string.sync_notification_connected, target)
 
             FfiClientState.RECONNECTING -> getString(R.string.sync_notification_reconnecting, target)
             null -> getString(R.string.sync_notification_disconnected)
         }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.sync_notification_title))
             .setContentText(statusText)
             .setContentIntent(openAppPending)
-            .addAction(
-                0,
-                getString(R.string.sync_notification_action_pick_file),
-                pickFilePending,
-            )
-            .addAction(
-                0,
-                getString(R.string.sync_notification_action_capture_photo),
-                capturePhotoPending,
-            )
-            .addAction(
-                0,
-                getString(R.string.sync_notification_action_send_clipboard),
-                sendClipboardPending,
-            )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(true)
             .setWhen(System.currentTimeMillis())
-            .build()
+        if (ui.state == FfiClientState.CONNECTED && ui.canSend) {
+            val send = PendingIntent.getActivity(
+                this, 3, Intent(this, ClipboardReadActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder.addAction(0, getString(R.string.sync_notification_action_send_clipboard), send)
+                .addAction(0, getString(R.string.sync_notification_action_pick_file),
+                    notificationAction(1, ClipboardSendActivity.ACTION_PICK_FILE))
+                .addAction(0, getString(R.string.sync_notification_action_capture_photo),
+                    notificationAction(2, ClipboardSendActivity.ACTION_CAPTURE_PHOTO))
+        }
+        return builder.build()
     }
 
     private fun notificationAction(requestCode: Int, action: String): PendingIntent {
@@ -343,18 +311,13 @@ class ClipboardSyncService : android.app.Service() {
         notificationRefreshJob = scope.launch {
             while (true) {
                 delay(NOTIFICATION_REFRESH_INTERVAL_MS)
-                val ui = SynlyEngine.uiState.value
-                showNotification(ui.state, ui.connectedDevice, ui.targetLabel)
+                showNotification()
             }
         }
     }
 
-    private fun showNotification(
-        state: FfiClientState?,
-        connectedDevice: String?,
-        targetLabel: String?,
-    ) {
+    private fun showNotification() {
         getSystemService(NotificationManager::class.java)
-            .notify(NOTIFICATION_ID, buildNotification(state, connectedDevice, targetLabel))
+            .notify(NOTIFICATION_ID, buildNotification(SynlyEngine.uiState.value))
     }
 }
