@@ -23,6 +23,7 @@ import com.azazo1.synly.core.parseLanAddress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.synly_core.FfiDiscoveredPeer
+import uniffi.synly_core.FfiRelayHost
 
 @Composable
 internal fun DevicePicker(
@@ -33,19 +34,26 @@ internal fun DevicePicker(
 ) {
     val context = LocalContext.current.applicationContext
     val settings = remember { SettingsStore.load(context) }
-    val discovery = settings.mdnsEnabled || (settings.lndEnabled && !settings.lndServerUrl.isNullOrBlank())
+    val direct = settings.mdnsEnabled || (settings.lndEnabled && !settings.lndServerUrl.isNullOrBlank())
+    val relay = settings.relayProfile?.takeIf { settings.relayEnabled }
+    val discovery = direct || relay != null
+    val active = settings.lastTarget?.takeIf { switching }
     val recent = remember(settings) {
         settings.recentTargets.filterNot { switching && it == settings.lastTarget }
             .associateWith { SynlyEngine.targetLabel(context, it) }
     }
     var peers by remember { mutableStateOf<List<FfiDiscoveredPeer>>(emptyList()) }
     var attempt by remember { mutableIntStateOf(0) }
-    var scanning by remember { mutableStateOf(discovery) }
+    var directScanning by remember { mutableStateOf(direct) }
+    var relayScanning by remember { mutableStateOf(relay != null) }
+    var relayHosts by remember { mutableStateOf<List<FfiRelayHost>>(emptyList()) }
+    var relayError by remember { mutableStateOf<String?>(null) }
+    val scanning = directScanning || relayScanning
     var scanError by remember { mutableStateOf<String?>(null) }
     var manual by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(attempt) {
-        if (!discovery) return@LaunchedEffect
-        scanning = true
+        if (!direct) return@LaunchedEffect
+        directScanning = true
         scanError = null
         val result = withContext(Dispatchers.IO) {
             runCatching { SynlyEngine.browseDevices(context, 3000) }
@@ -55,9 +63,21 @@ internal fun DevicePicker(
             emptyList()
         }.filter { peer ->
             peer.addresses.isNotEmpty() && peer.port.toInt() > 0 &&
-                !(switching && settings.lastTarget?.peerDeviceId == peer.deviceId)
+                !(active?.relay == null && active?.peerDeviceId == peer.deviceId)
         }.distinctBy { it.deviceId to it.port }
-        scanning = false
+        directScanning = false
+    }
+    // 两路独立返回, 中转超时不阻塞本地设备, 扫描不建立同步会话.
+    LaunchedEffect(attempt) {
+        if (relay == null) return@LaunchedEffect
+        relayScanning = true
+        relayError = null
+        val result = withContext(Dispatchers.IO) { runCatching { SynlyEngine.discoverRelay(relay) } }
+        relayHosts = result.getOrElse {
+            relayError = it.message ?: "请检查中转设置"
+            emptyList()
+        }.filterNot { active?.relay == relay && active.peerDeviceId == it.deviceId }
+        relayScanning = false
     }
 
     // 扫描完成后原位更新历史设备的地址, 不移动正在点击的目标.
@@ -66,11 +86,10 @@ internal fun DevicePicker(
         matches.firstOrNull { it.port.toInt() == target.port } ?: matches.singleOrNull()
     }
     val others = peers.filterNot { it in liveTargets.values }
-    LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp)) {
         if (!switching) {
             item {
                 Text("连接电脑", Modifier.padding(top = 16.dp, bottom = 8.dp), style = MaterialTheme.typography.headlineMedium)
-                Text("选择局域网电脑, 或通过中转连接其他网络的电脑.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         if (error != null) item { Text(error, Modifier.padding(top = 12.dp), color = MaterialTheme.colorScheme.error) }
@@ -89,18 +108,21 @@ internal fun DevicePicker(
                 Text(when {
                     scanning -> "正在查找设备"
                     recent.isNotEmpty() -> "其他设备"
-                    else -> "局域网设备"
+                    else -> "可用设备"
                 }, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                if (discovery && !scanning && (recent.isNotEmpty() || others.isNotEmpty())) {
+                if (discovery && !scanning && (recent.isNotEmpty() || others.isNotEmpty() || relayHosts.isNotEmpty())) {
                     TextButton(onClick = { attempt++ }) { Text("重新查找") }
                 }
             }
             if (scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
+            scanError?.let { Text("直连发现失败: $it", color = MaterialTheme.colorScheme.error) }
+            relayError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (!discovery) {
                 TextButton(onClick = onSettings) { Text("在设置中开启设备发现") }
-            } else if (!scanning && others.isEmpty()) {
-                Text(scanError?.let { "查找失败: $it" } ?: "没有找到其他设备, 可以手动输入电脑地址.",
-                    color = if (scanError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (!scanning && others.isEmpty() && relayHosts.isEmpty()) {
+                if (scanError == null && relayError == null) {
+                    Text("未发现其他设备, 请确认电脑已开始监听.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 if (recent.isEmpty()) {
                     Button(onClick = { attempt++ }, modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) { Text("重新查找") }
                 }
@@ -109,10 +131,15 @@ internal fun DevicePicker(
         items(others, key = { "${it.deviceId}:${it.port}" }) { peer ->
             DeviceRow(peer.deviceName, peer.target(), onConnect)
         }
-        item {
-            TextButton(onClick = { manual = true }) { Text("手动输入地址") }
+        if (relay != null) {
+            items(relayHosts, key = { "relay:${it.deviceId}" }) { host ->
+                DeviceRow(host.deviceName, relay.host(host.deviceId), onConnect, host.compatible)
+            }
         }
-        item { RelayConnection(settings.lastTarget?.relay, onConnect) }
+        item {
+            TextButton(onClick = { manual = true }) { Text("手动输入直连地址") }
+        }
+        item { BottomInset() }
     }
     if (manual) ManualAddressDialog(onDismiss = { manual = false }, onConnect = onConnect)
 }
@@ -120,10 +147,11 @@ internal fun DevicePicker(
 private fun FfiDiscoveredPeer.target() = SynlyTarget(addresses, port.toInt(), deviceId)
 
 @Composable
-private fun DeviceRow(name: String, target: SynlyTarget, onConnect: (SynlyTarget) -> Unit) {
-    val endpoint = "${target.addresses.first()}:${target.port}"
+private fun DeviceRow(name: String, target: SynlyTarget, onConnect: (SynlyTarget) -> Unit, compatible: Boolean = true) {
+    val endpoint = if (target.relay != null) "中转 / ${target.peerDeviceId?.take(8)}"
+        else "直连 / ${target.addresses.first()}:${target.port}"
     Row(
-        Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "连接") { onConnect(target) }
+        Modifier.fillMaxWidth().clickable(enabled = compatible, role = Role.Button, onClickLabel = "连接") { onConnect(target) }
             .heightIn(min = 68.dp).padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -134,7 +162,7 @@ private fun DeviceRow(name: String, target: SynlyTarget, onConnect: (SynlyTarget
                 Text(endpoint, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Text("连接", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+        Text(if (compatible) "连接" else "版本不兼容", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
     }
 }
 

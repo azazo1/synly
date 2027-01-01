@@ -21,8 +21,22 @@ const DEFAULT_CLIPBOARD_MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub struct RelaySettings {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub host_via_relay: bool,
+    #[serde(default)]
+    pub selected_host: Option<Uuid>,
     #[serde(flatten)]
     pub endpoint: synly_core::relay::RelayConfig,
+}
+
+impl RelaySettings {
+    pub fn active_for(&self, role: Option<ConnectionPreference>) -> bool {
+        self.enabled && match role {
+            Some(ConnectionPreference::Host) => self.host_via_relay,
+            Some(ConnectionPreference::Join) => self.selected_host.is_some(),
+            None => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -229,7 +243,25 @@ impl Default for RuntimeConfig {
 
 impl SynlyConfig {
     pub fn active_relay(&self) -> Option<&synly_core::relay::RelayConfig> {
-        self.relay.as_ref().filter(|relay| relay.enabled).map(|relay| &relay.endpoint)
+        self.relay.as_ref().filter(|relay| relay.active_for(self.runtime.connection)).map(|relay| &relay.endpoint)
+    }
+
+    pub fn relay_peer(&self) -> Option<Uuid> {
+        self.relay.as_ref().filter(|relay| relay.enabled).and_then(|relay| relay.selected_host)
+    }
+
+    pub fn select_peer(&mut self, query: &str) -> Result<()> {
+        if let Some(id) = query.trim().strip_prefix("relay:") {
+            let id = Uuid::parse_str(id).context("中转连接需要完整的主机 ID")?;
+            if id.is_nil() || id == self.device.device_id { bail!("请选择其他中转主机"); }
+            let relay = self.relay.as_mut().filter(|relay| relay.enabled).context("请先启用中转发现")?;
+            relay.selected_host = Some(id);
+        } else {
+            if let Some(relay) = self.relay.as_mut() { relay.selected_host = None; }
+            self.runtime.peer_query = query.trim().to_owned();
+        }
+        self.runtime.connection = Some(ConnectionPreference::Join);
+        Ok(())
     }
 
     /// 只在会话副本上屏蔽直连偏好, 保存和回填表单始终使用原始配置.

@@ -184,6 +184,9 @@ pub fn start_client(
 ) -> Result<ClientHandle> {
     if let Some(relay) = &target.relay {
         relay.validate()?;
+        if target.peer_device_id.is_none_or(|id| id.is_nil()) {
+            bail!("请选择中转主机");
+        }
         if !target.addresses.is_empty() || target.port != 0 {
             bail!("中转和直连目标不能混用");
         }
@@ -338,7 +341,7 @@ async fn connect_and_run(
 
 async fn dial(config: &ClientConfig, target: &mut ClientTarget) -> Result<SessionSocket> {
     if let Some(relay) = &target.relay {
-        return SessionSocket::join(relay).await;
+        return SessionSocket::join(relay, target.peer_device_id.context("未指定中转主机")?).await;
     }
     let socket = connect_with_rediscovery(config, target).await?.context("目标设备没有可用地址")?;
     Ok(SessionSocket::direct(socket)?)
@@ -575,6 +578,9 @@ async fn complete_trusted_pairing<T: AsyncByteStream + 'static>(
         ControlMessage::Error { message } => bail!("{}", message),
         other => bail!("意外的可信配对响应: {other:?}"),
     };
+    if relay.is_some() && trusted.device_id != remote.device_id {
+        bail!("实际连接的主机与选中的中转设备不一致");
+    }
     Ok(AuthenticatedSession {
         clipboard: ClipboardLink::for_client(remote_socket, relay, crypto::clipboard_client(&stream)?)?,
         stream: ByteStream::new(stream),
@@ -784,6 +790,9 @@ async fn connect_bootstrap_inner(
             other => bail!("意外的配对响应: {other:?}"),
         };
 
+    if target.relay.is_some() && target.peer_device_id != Some(remote.device_id) {
+        bail!("实际连接的主机与选中的中转设备不一致");
+    }
     if server_trusts_client
         && !config
             .trusted_devices

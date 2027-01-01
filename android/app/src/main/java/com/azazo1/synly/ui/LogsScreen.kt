@@ -5,20 +5,17 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -37,44 +34,22 @@ fun LogsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val logs by SynlyEngine.logs.collectAsStateWithLifecycle()
 
-    Scaffold { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
+    SynlyPage(
+        title = "日志",
+        onBack = onBack,
+        actions = {
+            TextButton(onClick = { SynlyLog.clear() }) { Text("清空") }
+            TextButton(onClick = { copyLogs(context, logs) }) { Text("复制") }
+        },
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            reverseLayout = true,
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = onBack) {
-                    Text("返回")
-                }
-                Text(
-                    "日志",
-                    style = MaterialTheme.typography.headlineSmall,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = { SynlyLog.clear() }) {
-                    Text("清空")
-                }
-                TextButton(onClick = { copyLogs(context, logs) }) {
-                    Text("复制")
-                }
-            }
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                reverseLayout = true,
-            ) {
-                items(logs) { entry ->
-                    LogRow(entry)
-                }
-            }
+            item { BottomInset() }
+            items(logs) { entry -> LogRow(entry) }
         }
     }
 }

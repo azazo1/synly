@@ -16,8 +16,8 @@ impl SessionSocket {
         Ok(Self { direct: Some(socket.peer_addr()?), stream: ByteStream::new(socket) })
     }
 
-    pub async fn join(relay: &crate::relay::RelayConfig) -> anyhow::Result<Self> {
-        let tunnel = relay.connect(crate::relay::Role::Join).await?;
+    pub async fn join(relay: &crate::relay::RelayConfig, host_id: uuid::Uuid) -> anyhow::Result<Self> {
+        let tunnel = relay.join(host_id).await?;
         Ok(Self { direct: None, stream: ByteStream::new(tunnel.stream) })
     }
 }

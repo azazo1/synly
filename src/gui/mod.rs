@@ -246,9 +246,9 @@ fn wire_window_callbacks(
     current_interaction: Arc<Mutex<Option<Uuid>>>,
 ) {
     let commands = handle.commands();
-    window.on_start_hosting(move || {
+    window.on_start_hosting(move |via_relay| {
         guard_callback("start_hosting", || {
-            send_command(&commands, AppCommand::StartHosting)
+            send_command(&commands, AppCommand::StartHosting { via_relay })
         })
     });
 
@@ -871,11 +871,13 @@ fn apply_snapshot(
     window.set_audio_layout_index(audio_layout_index(snapshot.desired.audio_layout));
     window.set_input_mode_index(input_mode_index(snapshot.desired.input.mode));
     let relay = snapshot.settings.relay.as_ref().filter(|relay| relay.enabled);
-    window.set_saved_relay_group(relay.map_or("", |relay| relay.endpoint.group.as_str()).into());
-    let summary = |runtime: &RuntimeConfig| match relay {
-        Some(relay) => {
-            let role = if runtime.connection == Some(ConnectionPreference::Join) { "加入" } else { "主机" };
-            format!("中转组 {} ({role}), 剪贴板 {}", relay.endpoint.group, runtime.clipboard_mode.label())
+    window.set_relay_configured(relay.is_some());
+    window.set_relay_active(active && relay.is_some_and(|r| r.active_for(snapshot.desired.connection)));
+    window.set_relay_discovery_error(snapshot.relay_discovery_error.as_deref().unwrap_or_default().into());
+    let summary = |runtime: &RuntimeConfig| match relay.filter(|r| r.active_for(runtime.connection)) {
+        Some(_) => {
+            let role = if runtime.connection == Some(ConnectionPreference::Join) { "客户端" } else { "主机" };
+            format!("中转{role}, 剪贴板 {}", runtime.clipboard_mode.label())
         }
         None => runtime_capability_summary(runtime),
     };
@@ -928,7 +930,7 @@ fn apply_snapshot(
             })
             .into(),
     );
-    let peers = snapshot
+    let mut peers = snapshot
         .discovered_peers
         .iter()
         .map(|peer| PeerRow {
@@ -948,6 +950,13 @@ fn apply_snapshot(
             trusted: peer.trusted,
         })
         .collect::<Vec<_>>();
+    peers.extend(snapshot.relay_hosts.iter().map(|host| PeerRow {
+        device_id: format!("relay:{}", host.device_id).into(),
+        title: host.device_name.clone().into(),
+        subtitle: format!("中转 | 协议 {} | {}", host.protocol_version, host.device_id).into(),
+        compatible: host.protocol_version == crate::protocol::PROTOCOL_VERSION,
+        trusted: snapshot.trusted_devices.iter().any(|peer| peer.device_id == host.device_id),
+    }));
     window.set_peers(ModelRc::new(VecModel::from(peers)));
     let sessions = snapshot
         .sessions
@@ -1207,7 +1216,6 @@ fn apply_settings_to_window(window: &AppWindow, runtime: &RuntimeConfig, setting
     let relay = settings.relay.as_ref();
     window.set_relay_enabled(relay.is_some_and(|relay| relay.enabled));
     window.set_relay_server_url(relay.map_or("", |relay| relay.endpoint.server_url.as_str()).into());
-    window.set_relay_group(relay.map_or("", |relay| relay.endpoint.group.as_str()).into());
     window.set_relay_bearer_token(relay.map_or("", |relay| relay.endpoint.bearer_token.as_str()).into());
     window.set_lnd_enabled(settings.discovery.lnd.is_some());
     window.set_lnd_server_url(
@@ -1319,17 +1327,15 @@ fn settings_from_window(
     let enabled = window.get_relay_enabled();
     let endpoint = RelayConfig {
         server_url: window.get_relay_server_url().trim().to_string(),
-        group: window.get_relay_group().trim().to_string(),
         bearer_token: window.get_relay_bearer_token().trim().to_string(),
     };
     if enabled {
         if endpoint.server_url.is_empty() { anyhow::bail!("请填写中转服务器地址"); }
-        if endpoint.group.is_empty() { anyhow::bail!("请填写中转组名"); }
-        if endpoint.bearer_token.is_empty() { anyhow::bail!("请填写中转组的 Bearer Token"); }
+        if endpoint.bearer_token.is_empty() { anyhow::bail!("请填写中转服务器的 Bearer Token"); }
         endpoint.validate()?;
     }
-    let relay = (enabled || !endpoint.server_url.is_empty() || !endpoint.group.is_empty() || !endpoint.bearer_token.is_empty())
-        .then_some(RelaySettings { enabled, endpoint });
+    let relay = (enabled || !endpoint.server_url.is_empty() || !endpoint.bearer_token.is_empty())
+        .then_some(RelaySettings { enabled, host_via_relay: false, selected_host: None, endpoint });
     let lnd = if window.get_lnd_enabled() {
         let server_url = window.get_lnd_server_url().trim().to_string();
         if server_url.is_empty() {
@@ -1636,7 +1642,6 @@ mod tests {
         apply_settings_to_window(&window, &runtime, &settings);
         window.set_relay_enabled(true);
         window.set_relay_server_url("https://example.com/path1/path2/synly".into());
-        window.set_relay_group("home".into());
         assert!(settings_from_window(&window, &runtime.input).is_err());
         window.set_relay_bearer_token("test-only-bearer-token".into());
         let (saved, settings, _) = settings_from_window(&window, &runtime.input).unwrap();

@@ -3,7 +3,7 @@ use crate::host::ActiveSlot;
 use crate::protocol::ClipboardFile;
 use crate::runtime_options::runtime_options_from_config;
 use synly_core::transport::frames;
-use synly_relay::{RelayConfig, Role, server};
+use synly_relay::{RelayConfig, RelayHost, server};
 
 #[tokio::test]
 async fn relay_pin_and_clipboard_file() {
@@ -17,12 +17,11 @@ async fn check_transfer() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let relay = RelayConfig {
         server_url: format!("http://{}", listener.local_addr()?),
-        group: "home".into(),
         bearer_token: "test-only-bearer-token".into(),
     };
     let router = server::router(server::Config {
         version: 1,
-        groups: HashMap::from([(relay.group.clone(), relay.bearer_token.clone())]),
+        bearer_token: relay.bearer_token.clone(),
     })?;
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut host = tests::sample_config_with_trusted_devices(vec![]);
@@ -33,11 +32,13 @@ async fn check_transfer() -> Result<()> {
     host.runtime.clipboard_mode = ClipboardMode::Both;
     host.relay = Some(crate::config::RelaySettings {
         enabled: true,
+        host_via_relay: true,
+        selected_host: None,
         endpoint: relay.clone(),
     });
     let mut client = host.clone();
     client.device = synly_core::identity::generate_device_config("join".into())?;
-    client.runtime.connection = Some(ConnectionPreference::Join);
+    client.select_peer(&format!("relay:{}", host.device.device_id))?;
     client.runtime.peer_query.clear();
     let pin = Some("123456".to_owned());
     let mut options = runtime_options_from_config(&host, pin.clone(), false)?;
@@ -56,7 +57,11 @@ async fn check_transfer() -> Result<()> {
     .await?;
     assert_eq!(peer, PeerTarget::Relay);
     let accept = async {
-        let tunnel = relay.connect(Role::Host).await?;
+        let tunnel = relay.register(&RelayHost {
+            device_id: host.device.device_id,
+            device_name: host.device.device_name.clone(),
+            protocol_version: crate::protocol::PROTOCOL_VERSION,
+        }).await?;
         let reserver = ActiveSlotReserver::new(Arc::new(std::sync::Mutex::new(
             ActiveSlot::with_preferred(None),
         )));

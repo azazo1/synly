@@ -8,6 +8,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,7 +23,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,6 +49,7 @@ import com.azazo1.synly.core.SettingsStore
 import com.azazo1.synly.core.SynlyCache
 import com.azazo1.synly.core.SynlyEngine
 import com.azazo1.synly.core.TrustedDeviceStore
+import com.azazo1.synly.service.ClipboardSyncService
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -154,26 +155,12 @@ fun SettingsScreen(onBack: () -> Unit, onOpenLogs: () -> Unit) {
         }
     }
 
-    Scaffold { padding ->
+    SynlyPage(title = "设置", onBack = onBack) {
         LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(16.dp),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(onClick = onBack) {
-                        Text("返回")
-                    }
-                    Text("设置", style = MaterialTheme.typography.headlineSmall)
-                }
-            }
-
             item { SyncPreferences(settings) { settings = it } }
             item {
                 Row(
@@ -257,7 +244,13 @@ fun SettingsScreen(onBack: () -> Unit, onOpenLogs: () -> Unit) {
             }
 
             item {
-                SettingsGroup("设备发现") {
+                RelaySettings(settings) { relay, enabled ->
+                    if (SynlyEngine.configureRelay(context, relay, enabled)) ClipboardSyncService.stop(context)
+                    settings = SettingsStore.load(context)
+                }
+            }
+            item {
+                SettingsGroup("直连设备发现") {
                     Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -427,6 +420,7 @@ fun SettingsScreen(onBack: () -> Unit, onOpenLogs: () -> Unit) {
             item { HorizontalDivider() }
             item { SettingRow("运行日志", onClick = onOpenLogs) }
             item { Text("Synly ${SynlyEngine.buildVersion()}", style = MaterialTheme.typography.bodySmall) }
+            item { BottomInset() }
         }
     }
 

@@ -5,6 +5,7 @@ import android.util.Log
 import com.azazo1.synly.SynlyApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +24,7 @@ import uniffi.synly_core.FfiDiscoveryConfig
 import uniffi.synly_core.FfiDiscoveredPeer
 import uniffi.synly_core.FfiLogListener
 import uniffi.synly_core.browseDevices
+import uniffi.synly_core.browseRelayHosts
 import uniffi.synly_core.initTracing
 import uniffi.synly_core.startClient
 
@@ -62,6 +64,7 @@ object SynlyEngine {
     }
 
     private var clientGeneration = 0L
+    private var stopping: Job? = null
 
     private fun listener(generation: Long) = object : FfiClientListener {
         override fun onEvent(event: FfiClientEvent) {
@@ -78,7 +81,7 @@ object SynlyEngine {
         handle = null
         currentTarget = null
         // FFI stop 等待任务退出, 不可持有回调锁调用, 否则最后一个回调可能相互等待.
-        if (previous != null) scope.launch {
+        if (previous != null) stopping = scope.launch {
             runCatching { previous.stop() }.onFailure { SynlyLog.w(TAG, "停止旧客户端失败", it) }
         }
     }
@@ -124,7 +127,10 @@ object SynlyEngine {
                 canReceive = false,
             )
         }
+        // 切换目标时等旧会话彻底停止. 等待期间不持有引擎锁, 允许继续取消或改选.
+        val barrier = stopping
         scope.launch {
+            barrier?.join()
             synchronized(SynlyEngine) {
                 if (clientGeneration == generation) runCatching { startInternal(context, target, generation) }
                     .onFailure { error ->
@@ -169,7 +175,7 @@ object SynlyEngine {
             discovery = discoveryConfig(settings),
         )
         val ffiTarget = FfiClientTarget(
-            relay = target.relay?.let { FfiRelayConfig(it.serverUrl, it.group, it.bearerToken) },
+            relay = target.relay?.let { FfiRelayConfig(it.serverUrl, it.bearerToken) },
             addresses = target.addresses,
             port = target.port.toUShort(),
             peerDeviceId = target.peerDeviceId,
@@ -281,6 +287,19 @@ object SynlyEngine {
         return browseDevices(discoveryConfig(settings), timeoutMs.toULong())
     }
 
+    fun discoverRelay(relay: RelayTarget) = browseRelayHosts(FfiRelayConfig(relay.serverUrl, relay.bearerToken))
+
+    @Synchronized
+    fun configureRelay(context: Context, relay: RelayTarget?, enabled: Boolean): Boolean {
+        val active = currentTarget?.relay
+        SettingsStore.saveRelay(context, relay, enabled)
+        if (active != null && (!enabled || active != relay)) {
+            stop()
+            return true
+        }
+        return false
+    }
+
     private fun discoveryConfig(settings: SynlySettings): FfiDiscoveryConfig {
         val lndServerUrl = if (settings.lndEnabled) settings.lndServerUrl else null
         val lndBearerToken = if (settings.lndEnabled) settings.lndBearerToken else null
@@ -295,17 +314,21 @@ object SynlyEngine {
     @Synchronized
     fun connect(context: Context, target: SynlyTarget): Boolean {
         val settings = SettingsStore.load(context)
+        if (!target.selectableWith(settings.relayProfile.takeIf { settings.relayEnabled })) {
+            publishMessage("目标设备不可用, 请重新查找")
+            return false
+        }
         SettingsStore.save(context, settings.copy(lastTarget = target))
         start(context, allowAutoReconnect = false)
         return currentTarget == target
     }
 
     fun targetLabel(context: Context, target: SynlyTarget): String {
-        target.relay?.let { return "中转组 ${it.group}" }
         val trustedName = target.peerDeviceId
             ?.let { id ->
                 TrustedDeviceStore.list(context).firstOrNull { it.deviceId == id }?.deviceName
             }
+        if (target.relay != null) return trustedName ?: "中转主机 ${target.peerDeviceId?.take(8).orEmpty()}"
         return trustedName ?: "${target.addresses.joinToString(", ")}:${target.port}"
     }
 
@@ -318,12 +341,7 @@ object SynlyEngine {
         val settings = SettingsStore.load(context)
         val target = settings.lastTarget ?: return
         if (target != currentTarget) return
-        if (target.relay != null) {
-            val updated = target.copy(peerDeviceId = remoteDeviceId)
-            SettingsStore.save(context, settings.copy(lastTarget = updated))
-            currentTarget = updated
-            return
-        }
+        if (target.relay != null) return
         if (target.peerDeviceId != null && target.peerDeviceId != remoteDeviceId) return
         val normalized = address?.trim()?.takeIf { it.isNotEmpty() }
             ?: target.addresses.firstOrNull()

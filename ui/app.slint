@@ -213,12 +213,11 @@ export component AppWindow inherits Window {
     in-out property <string> lnd-server-url;
     in-out property <string> lnd-bearer-token;
     in-out property <string> lnd-discovery-domain;
-    // 连接操作只使用已保存的组, 不读取设置页尚未应用的编辑值.
-    in property <string> saved-relay-group;
-    private property <bool> relay-active: root.saved-relay-group != "";
+    in property <bool> relay-configured;
+    in property <bool> relay-active;
+    in property <string> relay-discovery-error;
     in-out property <bool> relay-enabled: false;
     in-out property <string> relay-server-url;
-    in-out property <string> relay-group;
     in-out property <string> relay-bearer-token;
     in-out property <bool> notifications-enabled: true;
     in-out property <bool> start-hidden: false;
@@ -237,7 +236,7 @@ export component AppWindow inherits Window {
     in-out property <string> entered-pin;
     in-out property <bool> interaction-trust: false;
 
-    callback start-hosting();
+    callback start-hosting(bool);
     callback refresh-discovery();
     callback connect-peer(string);
     callback connect-query();
@@ -410,14 +409,12 @@ export component AppWindow inherits Window {
                             }
                             HorizontalLayout {
                                 spacing: 6px;
-                                Button { text: root.relay-active ? "作为组主机" : "监听"; enabled: !root.session-active; clicked => { root.start-hosting(); } }
+                                Button { text: root.relay-configured ? "本地监听" : "监听"; enabled: !root.session-active; clicked => { root.start-hosting(false); } }
+                                if root.relay-configured: Button { text: "中转监听"; enabled: !root.session-active; clicked => { root.start-hosting(true); } }
                                 Button {
-                                    text: root.relay-active ? "加入中转组" : "连接";
+                                    text: "连接";
                                     enabled: !root.session-active;
-                                    clicked => {
-                                        if root.relay-active { root.connect-query(); }
-                                        else { root.selected-page = 1; }
-                                    }
+                                    clicked => { root.selected-page = 1; }
                                 }
                                 Button { text: "断开全部"; enabled: root.session-active; clicked => { root.disconnect(); } }
                             }
@@ -518,21 +515,17 @@ export component AppWindow inherits Window {
                     height: 34px;
                     Text { text: "设备"; font-size: 22px; font-weight: 680; color: #202523; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
-                    if !root.relay-active: Button { text: "刷新"; clicked => { root.refresh-discovery(); } }
+                    Button { text: "刷新"; clicked => { root.refresh-discovery(); } }
                     Button { text: "断开"; enabled: root.session-active; clicked => { root.disconnect(); } }
                 }
-                if root.relay-active: HorizontalLayout {
-                    height: 34px;
-                    spacing: 6px;
-                    Text { text: "中转组: " + root.saved-relay-group; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                    Button { text: "中转设置"; clicked => { root.selected-page = 4; } }
-                    Button { text: "加入中转组"; enabled: !root.session-active; clicked => { root.connect-query(); } }
+                if root.relay-discovery-error != "": Text {
+                    text: root.relay-discovery-error; color: #874307; wrap: word-wrap;
                 }
-                if !root.relay-active: HorizontalLayout {
+                HorizontalLayout {
                     height: 34px;
                     spacing: 6px;
                     LineEdit { text <=> root.peer-query; placeholder-text: "设备名, ID 或地址"; horizontal-stretch: 1; }
-                    Button { text: "直连"; clicked => { root.connect-query(); } }
+                    Button { text: "直连"; enabled: !root.session-active; clicked => { root.connect-query(); } }
                 }
                 ScrollView {
                     vertical-stretch: 1;
@@ -730,10 +723,6 @@ export component AppWindow inherits Window {
                                         placeholder-text: "https://example.com/path1/path2/synly";
                                         edited(_) => { root.relay-bearer-token = ""; }
                                     }
-                                }
-                                HorizontalLayout {
-                                    Text { text: "组名"; width: 104px; vertical-alignment: center; }
-                                    LineEdit { text <=> root.relay-group; placeholder-text: "与服务端一致, 例如 home"; }
                                 }
                                 HorizontalLayout {
                                     Text { text: "Bearer Token"; width: 104px; vertical-alignment: center; }

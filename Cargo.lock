@@ -6520,16 +6520,19 @@ version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "clap",
  "hyper",
  "hyper-util",
  "reqwest",
  "serde",
+ "serde_json",
  "subtle",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

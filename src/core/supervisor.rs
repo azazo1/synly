@@ -56,6 +56,7 @@ pub struct AppSupervisor {
     session_pin: Option<String>,
     force_start: bool,
     discovery_task: Option<JoinHandle<()>>,
+    relay_discovery_task: Option<JoinHandle<()>>,
     discovery_epoch: u64,
     input_backend_generation: u64,
     pending_responses: HashMap<Uuid, oneshot::Sender<crate::runtime_control::InteractionResponse>>,
@@ -76,6 +77,10 @@ struct SessionHandle {
 }
 
 enum InternalEvent {
+    RelayDiscovery {
+        epoch: u64,
+        result: Result<Vec<synly_core::relay::RelayHost>, String>,
+    },
     Discovery {
         epoch: u64,
         result: Result<Vec<DiscoveredPeer>, String>,
@@ -120,6 +125,7 @@ impl AppSupervisor {
                 session_pin: None,
                 force_start,
                 discovery_task: None,
+                relay_discovery_task: None,
                 discovery_epoch: 0,
                 input_backend_generation: 0,
                 pending_responses: HashMap::new(),
@@ -166,6 +172,9 @@ impl AppSupervisor {
         }
 
         self.stop_session().await;
+        if let Some(task) = self.relay_discovery_task.take() {
+            task.abort();
+        }
         if let Some(task) = self.discovery_task.take() {
             task.abort();
         }
@@ -184,6 +193,13 @@ impl AppSupervisor {
                 session_pin,
             } => {
                 settings.device_name = settings.device_name.trim().to_string();
+                // 连接选择属于运行状态, 不能被设置表单覆盖或从旧服务器带到新服务器.
+                if let (Some(next), Some(old)) = (&mut settings.relay, &self.config.relay)
+                    && next.enabled && old.enabled && next.endpoint.server_url == old.endpoint.server_url
+                {
+                    next.host_via_relay = old.host_via_relay;
+                    next.selected_host = old.selected_host;
+                }
                 let mut candidate = self.config.clone();
                 apply_settings_to_config(&mut candidate, &runtime, &settings);
                 if let Err(error) = validate_settings(&candidate).and_then(|_| {
@@ -209,11 +225,14 @@ impl AppSupervisor {
                     return false;
                 }
                 let relay_changed = self.config.active_relay() != candidate.active_relay();
-                let discovery_changed = (candidate.active_relay().is_none()
-                    && settings.discovery != self.snapshot.settings.discovery)
-                    || self.config.active_relay().is_some() != candidate.active_relay().is_some();
+                let discovery_changed = settings.discovery != self.snapshot.settings.discovery
+                    || candidate.relay != self.config.relay;
                 let infrastructure_changed = settings.transfer != self.snapshot.settings.transfer
                     || relay_changed
+                    || (candidate.active_relay().is_some()
+                        && runtime.connection == Some(ConnectionPreference::Host)
+                        && (candidate.device.device_name != self.config.device.device_name
+                            || runtime.instance_name != self.config.runtime.instance_name))
                     || session_pin != self.session_pin;
                 let effective = candidate.session_runtime();
                 let reconnect = self.session.is_some()
@@ -232,11 +251,8 @@ impl AppSupervisor {
                     self.snapshot.lifecycle = AppLifecycle::Reconfiguring;
                     self.publish();
                     self.stop_session().await;
-                    // 从中转切回直连时, 还没有目标就等待用户选设备.
-                    if relay_changed && self.config.active_relay().is_none()
-                        && runtime.connection == Some(ConnectionPreference::Join)
-                        && runtime.peer_query.trim().is_empty()
-                    {
+                    // 移除中转设置时不擅自回退到历史直连地址或开始局域网监听.
+                    if relay_changed && self.config.active_relay().is_none() {
                         self.snapshot.pending = None;
                         self.publish();
                     } else {
@@ -273,7 +289,16 @@ impl AppSupervisor {
                 }
             }
             AppCommand::Start => self.start_session().await,
-            AppCommand::StartHosting => {
+            AppCommand::StartHosting { via_relay } => {
+                if via_relay && !self.config.relay.as_ref().is_some_and(|relay| relay.enabled) {
+                    self.set_error("请先保存中转设置".into());
+                    self.publish();
+                    return false;
+                }
+                if let Some(relay) = &mut self.config.relay {
+                    relay.host_via_relay = via_relay;
+                }
+                self.snapshot.settings.relay = self.config.relay.clone();
                 self.snapshot.desired.connection = Some(ConnectionPreference::Host);
                 self.config.runtime = self.snapshot.desired.clone();
                 self.save_settings();
@@ -284,11 +309,13 @@ impl AppSupervisor {
                 self.spawn_discovery_loop();
             }
             AppCommand::ConnectPeer(peer) => {
-                self.snapshot.desired.connection = Some(ConnectionPreference::Join);
-                if self.config.active_relay().is_none() {
-                    self.snapshot.desired.peer_query = peer;
+                if let Err(error) = self.config.select_peer(&peer) {
+                    self.set_error(error.to_string());
+                    self.publish();
+                    return false;
                 }
-                self.config.runtime = self.snapshot.desired.clone();
+                self.snapshot.desired = self.config.runtime.clone();
+                self.snapshot.settings.relay = self.config.relay.clone();
                 self.save_settings();
                 self.restart_session().await;
             }
@@ -473,6 +500,13 @@ impl AppSupervisor {
 
     async fn handle_internal_event(&mut self, event: InternalEvent) {
         match event {
+            InternalEvent::RelayDiscovery { epoch, result } => {
+                if epoch != self.discovery_epoch { return; }
+                self.snapshot.relay_discovery_error = result.as_ref().err().cloned();
+                self.snapshot.relay_hosts = result.unwrap_or_default().into_iter()
+                    .filter(|host| host.device_id != self.config.device.device_id).collect();
+                self.publish();
+            }
             InternalEvent::Discovery {
                 epoch,
                 result: Ok(peers),
@@ -936,12 +970,21 @@ impl AppSupervisor {
             task.abort();
         }
         self.discovery_epoch = self.discovery_epoch.saturating_add(1);
-        if self.config.active_relay().is_some() {
-            self.discovered_peers.clear();
-            self.snapshot.discovered_peers.clear();
-            return;
-        }
         let epoch = self.discovery_epoch;
+        if let Some(task) = self.relay_discovery_task.take() { task.abort(); }
+        self.snapshot.relay_hosts.clear();
+        self.snapshot.relay_discovery_error = None;
+        if let Some(settings) = self.config.relay.as_ref().filter(|r| r.enabled) {
+            let endpoint = settings.endpoint.clone();
+            let internal = self.internal_tx.clone();
+            self.relay_discovery_task = Some(tokio::spawn(async move {
+                loop {
+                    let result = endpoint.browse().await.map_err(|error| error.to_string());
+                    if internal.send(InternalEvent::RelayDiscovery { epoch, result }).is_err() { break; }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }));
+        }
         let discovery_config = self.config.discovery.clone();
         let internal = self.internal_tx.clone();
         self.discovery_task = Some(tokio::spawn(async move {
@@ -1084,6 +1127,9 @@ fn validate_settings(config: &SynlyConfig) -> Result<()> {
     if config.device.device_name.trim().is_empty() {
         anyhow::bail!("设备名不能为空");
     }
+    if let Some(relay) = config.relay.as_ref().filter(|r| r.enabled) {
+        relay.endpoint.validate()?;
+    }
     if config.clipboard.max_file_bytes == 0 {
         anyhow::bail!("剪贴板单文件限制必须大于 0");
     }
@@ -1182,17 +1228,23 @@ mod tests {
     }
 
     #[test]
-    fn relay_ignores_direct_preferences_until_disabled() {
+    fn relay_selection_keeps_direct_preferences_and_switches_by_target() {
         let mut config = test_config();
         config.runtime.connection = Some(ConnectionPreference::Join);
         config.relay = Some(crate::config::RelaySettings {
             enabled: true,
+            host_via_relay: false,
+            selected_host: None,
             endpoint: synly_core::relay::RelayConfig {
                 server_url: "https://example.com/synly".into(),
-                group: "home".into(),
                 bearer_token: "test-only-bearer-token".into(),
             },
         });
+        assert!(config.active_relay().is_none());
+        let id = Uuid::new_v4();
+        config.select_peer(&format!("relay:{id}")).unwrap();
+        assert_eq!(config.relay_peer(), Some(id));
+        assert!(config.active_relay().is_some());
         let before = config.session_runtime();
         config.runtime.peer_query = "desk".into();
         config.runtime.port = Some(4567);
@@ -1203,7 +1255,9 @@ mod tests {
         assert!(!requires_reconnect(&before, &after));
         assert!(!capability_fields_changed(Some(&before), &after));
         assert!(!audio_layout_pending(Some(&before), &after));
-        config.relay.as_mut().unwrap().enabled = false;
+        config.select_peer("desk").unwrap();
+        assert!(config.active_relay().is_none());
+        assert!(config.relay.as_ref().unwrap().enabled);
         assert_eq!(config.session_runtime(), config.runtime);
     }
 

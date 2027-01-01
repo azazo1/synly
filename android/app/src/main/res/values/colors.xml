@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#202523</color>
+    <color name="window_surface">#F8FAF9</color>
+    <bool name="light_system_bars">true</bool>
 </resources>
-

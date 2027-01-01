@@ -663,10 +663,11 @@ async fn connect_to_peer(
         }
         PeerTarget::Direct(_) | PeerTarget::Relay => {
             let relay = config.active_relay().cloned();
+            let relay_peer = config.relay_peer();
             let dial = || async {
                 match peer {
                     PeerTarget::Direct(address) => Ok::<_, anyhow::Error>(SessionSocket::direct(connect_tcp(*address.ip(), address.port()).await?)?),
-                    PeerTarget::Relay => SessionSocket::join(relay.as_ref().context("缺少中转配置")?).await,
+                    PeerTarget::Relay => SessionSocket::join(relay.as_ref().context("缺少中转配置")?, relay_peer.context("请选择中转主机")?).await,
                     _ => unreachable!(),
                 }
             };
@@ -1561,6 +1562,9 @@ where
         other => bail!("unexpected trusted pairing response: {other:?}"),
     };
 
+    if config.active_relay().is_some() && config.relay_peer() != Some(remote.device_id) {
+        bail!("实际连接的主机与选中的中转设备不一致");
+    }
     config.note_trusted_device_session(remote.device_id, &remote.device_name);
     config.save_trusted_devices()?;
 
@@ -1760,6 +1764,9 @@ async fn connect_to_untrusted_peer(
         other => bail!("unexpected bootstrap pairing response: {other:?}"),
     };
 
+    if config.active_relay().is_some() && config.relay_peer() != Some(remote.device_id) {
+        bail!("实际连接的主机与选中的中转设备不一致");
+    }
     let (server_trusts_client, trust_established) = match &reply {
         ControlMessage::PairDecision {
             server_trusts_client,

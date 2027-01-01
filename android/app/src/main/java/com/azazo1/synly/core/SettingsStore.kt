@@ -18,6 +18,8 @@ data class SynlySettings(
     val maxClipboardCacheBytes: Long = 512L * 1024 * 1024,
     val deviceName: String = DEFAULT_DEVICE_NAME,
     val autoReconnect: Boolean = true,
+    val relayProfile: RelayTarget? = null,
+    val relayEnabled: Boolean = false,
     val lastTarget: SynlyTarget? = null,
     val recentTargets: List<SynlyTarget> = emptyList(),
 )
@@ -29,8 +31,18 @@ object SettingsStore {
     fun load(context: Context): SynlySettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         SettingsMigrations.apply(prefs)
+        val relayProfile = prefs.getString("relay_url", null)?.let { url ->
+            RelayTarget(url, prefs.getString("relay_token", null).orEmpty())
+        }
+        val relayEnabled = prefs.getBoolean("relay_enabled", false)
         val lastTarget = prefs.getString("last_target", null)?.let { raw ->
-            runCatching { parseTarget(JSONObject(raw)) }.getOrNull()
+            runCatching {
+                val obj = JSONObject(raw)
+                if (obj.has("relay_host")) {
+                    val id = obj.getString("relay_host")
+                    relayProfile?.takeIf { relayEnabled && id.isNotBlank() }?.host(id)
+                } else parseTarget(obj)
+            }.getOrNull()
         }
         val recentTargets = prefs.getString("recent_targets", null)?.let { raw ->
             runCatching {
@@ -58,9 +70,24 @@ object SettingsStore {
             ),
             deviceName = prefs.getString("device_name", null) ?: DEFAULT_DEVICE_NAME,
             autoReconnect = prefs.getBoolean("auto_reconnect", true),
+            relayProfile = relayProfile,
+            relayEnabled = relayEnabled,
             lastTarget = lastTarget,
             recentTargets = recentTargets.filter { it.relay == null }.take(MAX_RECENT_TARGETS),
         )
+    }
+
+    // 单独保存, 避免断开, 直连或导入不含中转凭据的备份时删掉配置.
+    fun saveRelay(context: Context, relay: RelayTarget?, enabled: Boolean) {
+        val settings = load(context)
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("relay_url", relay?.serverUrl)
+            .putString("relay_token", relay?.bearerToken)
+            .putBoolean("relay_enabled", enabled)
+        if (settings.lastTarget?.relay != null && (!enabled || settings.lastTarget.relay != relay)) {
+            editor.remove("last_target")
+        }
+        editor.apply()
     }
 
     // 编辑设置期间可能刚好完成配对, 不用页面打开时的旧快照覆盖连接记录.
@@ -99,13 +126,7 @@ object SettingsStore {
     }
 
     private fun targetJson(target: SynlyTarget): JSONObject {
-        target.relay?.let { relay ->
-            return JSONObject()
-                .put("relay_url", relay.serverUrl)
-                .put("relay_group", relay.group)
-                .put("relay_token", relay.bearerToken)
-                .put("peer_device_id", target.peerDeviceId.orEmpty())
-        }
+        if (target.relay != null) return JSONObject().put("relay_host", requireNotNull(target.peerDeviceId))
         val addresses = JSONArray()
         target.addresses.forEach { addresses.put(it) }
         return JSONObject()
@@ -115,13 +136,6 @@ object SettingsStore {
     }
 
     private fun parseTarget(obj: JSONObject): SynlyTarget? {
-        if (obj.has("relay_url")) {
-            return SynlyTarget(
-                addresses = emptyList(), port = 0,
-                peerDeviceId = obj.optString("peer_device_id").takeIf { it.isNotBlank() },
-                relay = RelayTarget(obj.getString("relay_url"), obj.getString("relay_group"), obj.getString("relay_token")),
-            )
-        }
         val addresses = obj.optJSONArray("addresses") ?: JSONArray()
         val port = obj.optInt("port", 0)
         val parsedAddresses = (0 until addresses.length())

@@ -1,168 +1,191 @@
 //! 仅在回环地址监听 HTTP/1.1, 由同机 HTTPS 反向代理终止外层 TLS.
 
-use crate::{PAIRED, PROTOCOL, WAIT, valid_group, valid_token};
+use crate::{MAX_HOSTS, PAIRED, PROTOCOL, RelayHost, WAIT, valid_token};
 use anyhow::{Result, ensure};
 use axum::{
-    Router,
+    Json, Router,
     extract::{Path, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::get,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::{Arc, Mutex}, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
     time::{sleep, timeout},
 };
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default = "config_version")]
     pub version: u32,
-    pub groups: HashMap<String, String>,
+    pub bearer_token: String,
 }
 
-type Waiting = oneshot::Sender<(OnUpgrade, OwnedSemaphorePermit)>;
-const MAX_SESSIONS: usize = 8;
+fn config_version() -> u32 { 1 }
 
-struct Group {
-    token: String,
-    // None 是组内待接入的控制连接. 每个已认证会话另有一条独立剪贴板连接.
-    waiting: Mutex<HashMap<Option<u128>, Waiting>>,
+const MAX_SESSIONS: usize = 8;
+const MAX_CLIPBOARD: usize = MAX_HOSTS * MAX_SESSIONS;
+type Waiting = oneshot::Sender<(OnUpgrade, OwnedSemaphorePermit)>;
+
+struct HostSlot {
+    info: RelayHost,
+    waiting: Option<Waiting>,
     capacity: Arc<Semaphore>,
+}
+
+#[derive(Default)]
+struct Registry {
+    hosts: HashMap<Uuid, HostSlot>,
+    // 剪贴板由已认证会话导出的随机 ID 路由, 不进入设备列表.
+    clipboard: HashMap<Uuid, Waiting>,
+}
+
+impl Registry {
+    fn prune(&mut self) {
+        self.hosts.retain(|_, slot| {
+            if slot.waiting.as_ref().is_some_and(Waiting::is_closed) {
+                slot.waiting = None;
+            }
+            slot.waiting.is_some() || slot.capacity.available_permits() < MAX_SESSIONS
+        });
+        self.clipboard.retain(|_, tx| !tx.is_closed());
+    }
+}
+
+struct Server {
+    token: String,
+    registry: Mutex<Registry>,
     clipboard_capacity: Arc<Semaphore>,
+}
+
+impl Server {
+    fn authorize(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        let token = headers.get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        if !bool::from(token.as_bytes().ct_eq(self.token.as_bytes())) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(())
+    }
+}
+
+pub fn router(config: Config) -> Result<Router> {
+    ensure!(config.version == config_version() && valid_token(&config.bearer_token), "中转配置版本或 Bearer Token 无效");
+    Ok(Router::new()
+        .route("/v1/hosts", get(hosts))
+        .route("/v1/{role}/{host}", get(upgrade))
+        .route("/v1/{role}/clipboard/{channel}", get(upgrade))
+        .with_state(Arc::new(Server {
+            token: config.bearer_token,
+            registry: Mutex::new(Registry::default()),
+            clipboard_capacity: Arc::new(Semaphore::new(MAX_CLIPBOARD)),
+        })))
+}
+
+async fn hosts(State(server): State<Arc<Server>>, headers: HeaderMap) -> Result<impl IntoResponse, StatusCode> {
+    server.authorize(&headers)?;
+    let mut registry = server.registry.lock().unwrap();
+    registry.prune();
+    let available = registry.hosts.values()
+        .filter(|slot| slot.waiting.is_some() && slot.capacity.available_permits() > 0)
+        .map(|slot| slot.info.clone()).collect::<Vec<_>>();
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(available)))
 }
 
 #[derive(Deserialize)]
 struct Route {
-    group: String,
     role: String,
-    id: Option<String>,
+    host: Option<Uuid>,
+    channel: Option<Uuid>,
 }
 
-type Groups = Arc<HashMap<String, Group>>;
-
-pub fn router(config: Config) -> Result<Router> {
-    ensure!(
-        config.version == 1 && !config.groups.is_empty(),
-        "需要版本 1 和至少一个中转组"
-    );
-    let mut groups = HashMap::new();
-    for (name, token) in config.groups {
-        ensure!(
-            valid_group(&name) && valid_token(&token),
-            "中转组名或 Bearer Token 格式无效"
-        );
-        groups.insert(
-            name,
-            Group {
-                token,
-                waiting: Mutex::new(HashMap::new()),
-                capacity: Arc::new(Semaphore::new(MAX_SESSIONS)),
-                clipboard_capacity: Arc::new(Semaphore::new(MAX_SESSIONS)),
-            },
-        );
-    }
-    Ok(Router::new()
-        .route("/v1/{group}/{role}", get(upgrade))
-        .route("/v1/{group}/{role}/clipboard/{id}", get(upgrade))
-        .with_state(Arc::new(groups)))
+fn advertised_host(device_id: Uuid, headers: &HeaderMap) -> Result<RelayHost, StatusCode> {
+    let device_name = headers.get("synly-name")
+        .and_then(|v| URL_SAFE_NO_PAD.decode(v.as_bytes()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let protocol_version = headers.get("synly-version")
+        .and_then(|v| v.to_str().ok()?.parse().ok()).ok_or(StatusCode::BAD_REQUEST)?;
+    let info = RelayHost { device_id, device_name, protocol_version };
+    info.valid().then_some(info).ok_or(StatusCode::BAD_REQUEST)
 }
 
 async fn upgrade(
-    State(groups): State<Groups>,
-    Path(Route {
-        group: name,
-        role,
-        id,
-    }): Path<Route>,
+    State(server): State<Arc<Server>>,
+    Path(route): Path<Route>,
     mut request: Request,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let group = groups.get(&name).ok_or(StatusCode::UNAUTHORIZED)?;
     let headers = request.headers();
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if !bool::from(token.as_bytes().ct_eq(group.token.as_bytes())) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    server.authorize(headers)?;
     if request.method() != axum::http::Method::GET
         || !headers.get(header::UPGRADE).is_some_and(|v| v == PROTOCOL)
-        || !headers
-            .get(header::CONNECTION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.split(',')
-                    .any(|s| s.trim().eq_ignore_ascii_case("upgrade"))
-            })
+        || !headers.get(header::CONNECTION).and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|s| s.trim().eq_ignore_ascii_case("upgrade")))
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let route = match id {
-        None => None,
-        Some(id) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Some(u128::from_str_radix(&id, 16).map_err(|_| StatusCode::BAD_REQUEST)?)
-        }
-        _ => return Err(StatusCode::BAD_REQUEST),
-    };
-    let stream = hyper::upgrade::on(&mut request);
-    let mut waiting = group.waiting.lock().unwrap();
-    waiting.retain(|_, tx| !tx.is_closed());
-    match role.as_str() {
+    let mut registry = server.registry.lock().unwrap();
+    registry.prune();
+    match route.role.as_str() {
         "host" => {
-            if waiting.contains_key(&route) {
-                return Err(StatusCode::CONFLICT);
-            }
-            if route.is_some() && waiting.keys().flatten().count() >= MAX_SESSIONS {
-                return Err(StatusCode::TOO_MANY_REQUESTS);
-            }
             let (tx, rx) = oneshot::channel();
-            waiting.insert(route, tx);
+            if let Some(id) = route.host {
+                let info = advertised_host(id, headers)?;
+                if registry.hosts.len() >= MAX_HOSTS && !registry.hosts.contains_key(&id) {
+                    return Err(StatusCode::TOO_MANY_REQUESTS);
+                }
+                let slot = registry.hosts.entry(id).or_insert_with(|| HostSlot {
+                    info: info.clone(), waiting: None, capacity: Arc::new(Semaphore::new(MAX_SESSIONS)),
+                });
+                if slot.waiting.is_some() { return Err(StatusCode::CONFLICT); }
+                slot.info = info;
+                slot.waiting = Some(tx);
+            } else {
+                let id = route.channel.ok_or(StatusCode::BAD_REQUEST)?;
+                if registry.clipboard.contains_key(&id) { return Err(StatusCode::CONFLICT); }
+                if registry.clipboard.len() >= MAX_CLIPBOARD { return Err(StatusCode::TOO_MANY_REQUESTS); }
+                registry.clipboard.insert(id, tx);
+            }
+            let stream = hyper::upgrade::on(&mut request);
             tokio::spawn(async move {
-                if let Err(error) = forward(stream, rx, &name).await {
-                    tracing::debug!(group = %name, %error, "中转连接结束");
+                if let Err(error) = forward(stream, rx).await {
+                    tracing::debug!(%error, "中转连接结束");
                 }
             });
         }
         "join" => {
-            let capacity = if route.is_some() {
-                &group.clipboard_capacity
+            let (tx, permit) = if let Some(id) = route.host {
+                let slot = registry.hosts.get_mut(&id).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                let permit = slot.capacity.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+                (slot.waiting.take(), permit)
             } else {
-                &group.capacity
+                let id = route.channel.ok_or(StatusCode::BAD_REQUEST)?;
+                let permit = server.clipboard_capacity.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+                (registry.clipboard.remove(&id), permit)
             };
-            let permit = capacity
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-            let tx = waiting
-                .remove(&route)
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            tx.send((stream, permit))
+            tx.ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+                .send((hyper::upgrade::on(&mut request), permit))
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
         _ => return Err(StatusCode::NOT_FOUND),
     }
-    Ok((
-        StatusCode::SWITCHING_PROTOCOLS,
-        [(header::CONNECTION, "Upgrade"), (header::UPGRADE, PROTOCOL)],
-    ))
+    Ok((StatusCode::SWITCHING_PROTOCOLS, [(header::CONNECTION, "Upgrade"), (header::UPGRADE, PROTOCOL)]))
 }
 
 async fn forward(
     host: OnUpgrade,
     mut next: oneshot::Receiver<(OnUpgrade, OwnedSemaphorePermit)>,
-    group: &str,
 ) -> Result<()> {
     let mut host = TokioIo::new(timeout(Duration::from_secs(10), host).await??);
     let (join, _permit) = loop {
@@ -174,15 +197,14 @@ async fn forward(
     };
     let mut join = TokioIo::new(timeout(Duration::from_secs(10), join).await??);
     tokio::try_join!(host.write_u8(PAIRED), join.write_u8(PAIRED))?;
-    tracing::info!(%group, "同组连接已接通");
-    // 任一端关闭就释放两端和组内名额, 不等待已失联设备的反向 EOF.
+    tracing::info!("中转连接已接通");
     let (mut hr, mut hw) = tokio::io::split(host);
     let (mut jr, mut jw) = tokio::io::split(join);
     tokio::select! {
         result = tokio::io::copy(&mut hr, &mut jw) => result?,
         result = tokio::io::copy(&mut jr, &mut hw) => result?,
     };
-    tracing::info!(%group, "中转会话断开");
+    tracing::info!("中转会话断开");
     Ok(())
 }
 

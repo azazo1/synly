@@ -5,7 +5,7 @@ use crate::protocol::PROTOCOL_VERSION;
 use crate::runtime_options::RuntimeOptions;
 use anyhow::{Context, Result};
 use std::{net::SocketAddr, time::Duration};
-use synly_core::relay::{RelayConfig, Role, Tunnel};
+use synly_core::relay::{RelayConfig, RelayHost, Tunnel};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
@@ -31,8 +31,13 @@ impl Listener {
     ) -> Result<(Self, JoinHandle<Result<()>>)> {
         if let Some(relay) = config.active_relay() {
             let (tx, rx) = mpsc::channel(1);
-            tracing::info!(group = %relay.group, "仅接受同组中转连接, 不监听局域网端口");
-            let task = tokio::spawn(register(relay.clone(), tx, shutdown));
+            let host = RelayHost {
+                device_id: config.device.device_id,
+                device_name: options.instance_name.clone().unwrap_or_else(|| config.device.device_name.clone()),
+                protocol_version: PROTOCOL_VERSION,
+            };
+            tracing::info!(device = %host.device_id, "注册中转主机, 不监听局域网端口");
+            let task = tokio::spawn(register(relay.clone(), host, tx, shutdown));
             return Ok((Self::Relay(rx), task));
         }
         let listener = TcpListener::bind(("0.0.0.0", options.pairing.port.unwrap_or(0)))
@@ -107,6 +112,7 @@ pub(super) async fn route_lan(
 // 单独持有待配对的连接, 避免 host 事件循环的 select 取消正在等待的注册.
 async fn register(
     relay: RelayConfig,
+    host: RelayHost,
     tx: mpsc::Sender<Tunnel>,
     shutdown: CancellationToken,
 ) -> Result<()> {
@@ -115,7 +121,7 @@ async fn register(
         let result = tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
             _ = tx.closed() => return Ok(()),
-            result = relay.connect(Role::Host) => result,
+            result = relay.register(&host) => result,
         };
         match result {
             Ok(tunnel) => {

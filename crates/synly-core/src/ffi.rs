@@ -275,8 +275,31 @@ pub struct FfiClientConfig {
 #[derive(uniffi::Record)]
 pub struct FfiRelayConfig {
     pub server_url: String,
-    pub group: String,
     pub bearer_token: String,
+}
+
+impl From<FfiRelayConfig> for crate::relay::RelayConfig {
+    fn from(config: FfiRelayConfig) -> Self {
+        Self { server_url: config.server_url, bearer_token: config.bearer_token }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct FfiRelayHost {
+    pub device_id: String,
+    pub device_name: String,
+    pub compatible: bool,
+}
+
+#[uniffi::export]
+pub fn browse_relay_hosts(config: FfiRelayConfig) -> Result<Vec<FfiRelayHost>, FfiError> {
+    let endpoint = crate::relay::RelayConfig::from(config);
+    let hosts = runtime().block_on(endpoint.browse())?;
+    Ok(hosts.into_iter().map(|host| FfiRelayHost {
+        device_id: host.device_id.to_string(),
+        device_name: host.device_name,
+        compatible: host.protocol_version == crate::protocol::PROTOCOL_VERSION,
+    }).collect())
 }
 
 #[derive(uniffi::Record)]
@@ -623,11 +646,7 @@ pub fn start_client(
             discovery,
         },
         client::ClientTarget {
-            relay: target.relay.map(|relay| crate::relay::RelayConfig {
-                server_url: relay.server_url,
-                group: relay.group,
-                bearer_token: relay.bearer_token,
-            }),
+            relay: target.relay.map(Into::into),
             addresses,
             port: target.port,
             peer_device_id,

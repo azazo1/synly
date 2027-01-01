@@ -6,6 +6,9 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -55,21 +58,19 @@ fun MainScreen(ui: SynlyUiState) {
         when (page) {
             Page.LOGS -> LogsScreen(onBack = back)
             Page.SETTINGS -> SettingsScreen(onBack = back, onOpenLogs = { page = Page.LOGS })
-            Page.HOME, Page.DEVICES -> Scaffold { padding ->
-                Column(
-                    Modifier.fillMaxSize().padding(padding).imePadding()
-                        .wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 600.dp)
-                        .fillMaxWidth().padding(horizontal = 20.dp),
-                ) {
-                    val switching = page == Page.DEVICES
-                    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (switching) "切换设备" else "Synly", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                        if (switching) {
-                            TextButton(onClick = back) { Text("返回") }
-                        } else {
-                            TextButton(onClick = { page = Page.SETTINGS }) { Text("设置") }
+            Page.HOME, Page.DEVICES -> {
+                val switching = page == Page.DEVICES
+                SynlyPage(
+                    title = if (switching) "切换设备" else "Synly",
+                    onBack = if (switching) back else null,
+                    actions = {
+                        if (!switching) {
+                            IconButton(onClick = { page = Page.SETTINGS }) {
+                                Icon(Icons.Filled.Settings, contentDescription = "设置")
+                            }
                         }
-                    }
+                    },
+                ) {
                     when {
                         switching || ui.state == null -> DevicePicker(
                             switching = switching,
@@ -101,14 +102,17 @@ fun MainScreen(ui: SynlyUiState) {
 @Composable
 private fun ConnectionProgress(ui: SynlyUiState, onCancel: () -> Unit) {
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 32.dp),
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            .padding(horizontal = 20.dp, vertical = 32.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text(ui.targetLabel.orEmpty(), style = MaterialTheme.typography.headlineMedium)
         LinearProgressIndicator(Modifier.fillMaxWidth())
         Text(when (ui.state) {
             FfiClientState.PAIRING -> "等待电脑确认配对"
-            FfiClientState.RECONNECTING -> "正在重连, 请检查电脑和手机是否在同一网络"
+            FfiClientState.RECONNECTING -> if (SynlyEngine.usesRelay()) "正在重连, 请检查电脑是否仍在中转监听"
+                else "正在重连, 请检查电脑和手机是否在同一网络"
             else -> "正在连接"
         })
         OutlinedButton(onClick = onCancel) { Text("取消连接") }
@@ -127,22 +131,27 @@ private fun ConnectedDevice(ui: SynlyUiState, onSwitch: () -> Unit, onDisconnect
     var mode by remember { mutableStateOf(SettingsStore.load(context).clipboardMode) }
     var editMode by remember { mutableStateOf(false) }
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(ui.connectedDevice ?: ui.targetLabel.orEmpty(), style = MaterialTheme.typography.headlineMedium)
+                val connection = if (SynlyEngine.usesRelay()) "已通过中转连接" else "已直连"
                 val status = when {
-                    ui.canSend && ui.canReceive -> "已连接, 可发送和接收"
-                    ui.canSend -> "已连接, 仅可发送"
-                    ui.canReceive -> "已连接, 仅可接收"
-                    else -> "已连接, 剪贴板同步暂停"
+                    ui.canSend && ui.canReceive -> "$connection, 可发送和接收"
+                    ui.canSend -> "$connection, 仅可发送"
+                    ui.canReceive -> "$connection, 仅可接收"
+                    else -> "$connection, 剪贴板同步暂停"
                 }
                 Text(status, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
             }
             Box {
-                TextButton(onClick = { menu = true }) { Text("管理连接") }
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "管理连接")
+                }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("切换设备") }, onClick = { menu = false; onSwitch() })
                     DropdownMenuItem(text = { Text("重新连接") }, onClick = {

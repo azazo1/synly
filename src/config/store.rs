@@ -743,7 +743,7 @@ mod tests {
         config.runtime.peer_query = "desk".into();
         config.relay = Some(toml::from_str(r#"
             server_url = "https://example.com/path1/path2/synly"
-            group = "home"
+            selected_host = "12345678-1234-4234-8234-123456789abc"
             bearer_token = "test-only-bearer-token"
         "#).unwrap());
         for enabled in [true, false, true] {

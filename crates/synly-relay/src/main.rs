@@ -7,10 +7,10 @@ use tokio::net::TcpListener;
 #[derive(Parser)]
 #[command(
     version = option_env!("SYNLY_BUILD_VERSION").unwrap_or("dev-build"),
-    about = "Synly 同组中转服务, 公网接入请在前面部署 HTTPS 反向代理"
+    about = "Synly 多主机中转服务, 公网接入请在前面部署 HTTPS 反向代理"
 )]
 struct Args {
-    /// 包含组名与 Bearer Token 的 TOML 文件
+    /// 包含 Bearer Token 的 TOML 文件
     #[arg(long)]
     config: PathBuf,
     #[arg(long, default_value = "127.0.0.1:8787")]
@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
     );
     let text = std::fs::read_to_string(args.config).context("读取中转配置失败")?;
     let config = toml::from_str(&text)
-        .map_err(|_| anyhow::anyhow!("中转配置解析失败, 请检查版本和 groups 表"))?;
+        .map_err(|_| anyhow::anyhow!("中转配置无效, 请检查 bearer_token"))?;
     let app = router(config)?;
     let listener = TcpListener::bind(args.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "Synly 中转服务已启动");

@@ -682,6 +682,8 @@ internal object IntegrityCheckingUniffiLib {
     }
     external fun uniffi_synly_core_checksum_func_browse_devices(
     ): Int
+    external fun uniffi_synly_core_checksum_func_browse_relay_hosts(
+    ): Int
     external fun uniffi_synly_core_checksum_func_build_version(
     ): Int
     external fun uniffi_synly_core_checksum_func_format_human_bytes(
@@ -761,6 +763,8 @@ internal object UniffiLib {
     external fun uniffi_synly_core_fn_init_callback_vtable_ffiloglistener(`vtable`: UniffiVTableCallbackInterfaceFfiLogListener,
     ): Unit
     external fun uniffi_synly_core_fn_func_browse_devices(`config`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_synly_core_fn_func_browse_relay_hosts(`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_synly_core_fn_func_build_version(uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -896,6 +900,9 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_synly_core_checksum_func_browse_devices() != 31689) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_synly_core_checksum_func_browse_relay_hosts() != 38405) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_synly_core_checksum_func_build_version() != 40105) {
@@ -2045,8 +2052,6 @@ public object FfiConverterTypeFfiDiscoveryConfig: FfiConverterRustBuffer<FfiDisc
 data class FfiRelayConfig (
     var `serverUrl`: kotlin.String
     , 
-    var `group`: kotlin.String
-    , 
     var `bearerToken`: kotlin.String
     
 ){
@@ -2066,20 +2071,56 @@ public object FfiConverterTypeFfiRelayConfig: FfiConverterRustBuffer<FfiRelayCon
         return FfiRelayConfig(
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
-            FfiConverterString.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiRelayConfig) = (
             FfiConverterString.allocationSize(value.`serverUrl`) +
-            FfiConverterString.allocationSize(value.`group`) +
             FfiConverterString.allocationSize(value.`bearerToken`)
     )
 
     override fun write(value: FfiRelayConfig, buf: ByteBuffer) {
             FfiConverterString.write(value.`serverUrl`, buf)
-            FfiConverterString.write(value.`group`, buf)
             FfiConverterString.write(value.`bearerToken`, buf)
+    }
+}
+
+
+
+data class FfiRelayHost (
+    var `deviceId`: kotlin.String
+    ,
+    var `deviceName`: kotlin.String
+    ,
+    var `compatible`: kotlin.Boolean
+
+){
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRelayHost: FfiConverterRustBuffer<FfiRelayHost> {
+    override fun read(buf: ByteBuffer): FfiRelayHost {
+        return FfiRelayHost(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRelayHost) = (
+            FfiConverterString.allocationSize(value.`deviceId`) +
+            FfiConverterString.allocationSize(value.`deviceName`) +
+            FfiConverterBoolean.allocationSize(value.`compatible`)
+    )
+
+    override fun write(value: FfiRelayHost, buf: ByteBuffer) {
+            FfiConverterString.write(value.`deviceId`, buf)
+            FfiConverterString.write(value.`deviceName`, buf)
+            FfiConverterBoolean.write(value.`compatible`, buf)
     }
 }
 
@@ -2950,6 +2991,34 @@ public object FfiConverterSequenceTypeFfiDiscoveredPeer: FfiConverterRustBuffer<
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiRelayHost: FfiConverterRustBuffer<List<FfiRelayHost>> {
+    override fun read(buf: ByteBuffer): List<FfiRelayHost> {
+        val len = buf.getInt()
+        return List<FfiRelayHost>(len) {
+            FfiConverterTypeFfiRelayHost.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiRelayHost>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiRelayHost.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiRelayHost>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiRelayHost.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBuffer<List<FfiTrustedDeviceConfig>> {
     override fun read(buf: ByteBuffer): List<FfiTrustedDeviceConfig> {
         val len = buf.getInt()
@@ -2981,6 +3050,17 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
     )
     }
     
+
+    @Throws(FfiException::class) fun `browseRelayHosts`(`config`: FfiRelayConfig): List<FfiRelayHost> {
+            return FfiConverterSequenceTypeFfiRelayHost.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_synly_core_fn_func_browse_relay_hosts(
+
+        FfiConverterTypeFfiRelayConfig.lower(`config`),_status)
+}
+    )
+    }
+
 
         /**
          * 当前构建版本号. 日常为 `dev-build`, 发布构建由 `scripts/build-version.py` 或 CI 注入.
@@ -3058,5 +3138,4 @@ public object FfiConverterSequenceTypeFfiTrustedDeviceConfig: FfiConverterRustBu
     )
     }
     
-
 

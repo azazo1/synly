@@ -6,12 +6,13 @@ version = 10
 [device]
 device_name = "workstation"
 
-# 可在桌面设置中启用跨网中转. host 和 join 均使用同组中转, 关闭后恢复直连.
+# 开启发现不会切换正在使用的连接. 可在桌面状态页选择本地监听或中转监听.
 # [relay]
 # enabled = true
 # server_url = "https://example.com/path1/path2/synly"
-# group = "home"
 # bearer_token = "replace-with-a-random-token"
+# host_via_relay = true  # 作为主机时使用中转, 默认为 false.
+# selected_host = "12345678-1234-4234-8234-123456789abc"  # 加入时使用的中转主机 ID, 不填则直连.
 
 [clipboard]
 max_file_bytes = 104857600

@@ -64,8 +64,11 @@ fn main() -> Result<()> {
     if let Err(error) = tracing_utils::apply_configured_level(configured_filter) {
         tracing::warn!("无法应用日志等级 {configured_filter}, 继续使用默认等级: {error:#}");
     }
-    let session_override = cli.session_override();
-    if let Some(session) = &session_override {
+    let mut session_override = cli.session_override();
+    if let Some(session) = &mut session_override {
+        if let Some(peer) = session.peer_query.take().filter(|peer| !peer.trim().is_empty()) {
+            config.select_peer(&peer)?;
+        }
         session.apply_to(&mut config.runtime, cli.headless);
     }
     if cli.headless {

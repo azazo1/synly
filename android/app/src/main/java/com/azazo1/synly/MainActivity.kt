@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -24,6 +25,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        // 三键区域由页面绘制纯色背景, 不再叠加系统的灰色遮罩.
+        window.isNavigationBarContrastEnforced = false
         SynlyEngine.init(applicationContext)
         val settings = SettingsStore.load(applicationContext)
         if (settings.autoReconnect && settings.lastTarget != null) {
