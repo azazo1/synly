@@ -575,6 +575,7 @@ impl AppSupervisor {
                     return;
                 }
                 self.session = None;
+                self.snapshot.listen_addr = None;
                 self.snapshot.applied = None;
                 self.snapshot.pending = None;
                 self.snapshot.interaction = None;
@@ -603,6 +604,7 @@ impl AppSupervisor {
             RuntimeEvent::Lifecycle(lifecycle) => {
                 self.snapshot.lifecycle = map_lifecycle(lifecycle);
             }
+            RuntimeEvent::Listening(address) => self.snapshot.listen_addr = Some(address),
             RuntimeEvent::Connected(peer) => {
                 if !self
                     .snapshot
@@ -862,6 +864,7 @@ impl AppSupervisor {
     }
 
     async fn stop_session(&mut self) {
+        self.snapshot.listen_addr = None;
         let Some(mut session) = self.session.take() else {
             self.snapshot.lifecycle = AppLifecycle::Idle;
             self.snapshot.applied = None;
@@ -1385,6 +1388,37 @@ mod tests {
             supervisor.current_capabilities().input_mode,
             InputMode::Receive
         );
+    }
+
+    #[tokio::test]
+    async fn lan_listener_reports_assigned_port_only_while_running() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+
+        let mut config = test_config();
+        config.device.identity_public_key = STANDARD_NO_PAD.encode([0; 32]);
+        config.runtime.connection = Some(ConnectionPreference::Host);
+        config.discovery.mdns_enabled = false;
+        let (mut supervisor, handle) = AppSupervisor::new(config, false);
+        let snapshots = handle.snapshots();
+        supervisor.start_session().await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while snapshots.borrow().listen_addr.is_none() {
+                assert!(
+                    supervisor.session.is_some(),
+                    "{:?}",
+                    supervisor.snapshot.last_error
+                );
+                let event = supervisor.internal_rx.recv().await.unwrap();
+                supervisor.handle_internal_event(event).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_ne!(snapshots.borrow().listen_addr.unwrap().port(), 0);
+        assert!(snapshots.borrow().desired.port.is_none());
+        supervisor.stop_session().await;
+        assert!(snapshots.borrow().listen_addr.is_none());
     }
 
     #[tokio::test]

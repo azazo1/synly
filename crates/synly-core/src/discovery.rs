@@ -913,7 +913,7 @@ fn same_ipv4_subnet(remote: Ipv4Addr, local: Ipv4Addr, netmask: Ipv4Addr) -> boo
     u32::from(remote) & u32::from(netmask) == u32::from(local) & u32::from(netmask)
 }
 
-fn local_ipv4_addresses() -> Result<Vec<Ipv4Addr>> {
+pub fn local_ipv4_addresses() -> Result<Vec<Ipv4Addr>> {
     let interfaces = local_ipv4_interfaces()?;
     let mut addrs = interfaces
         .into_iter()

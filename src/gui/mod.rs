@@ -10,6 +10,7 @@ use crate::settings::{AudioMode, ClipboardMode, ConnectionPreference, LogLevel};
 use crate::update::{self, UpdateHandle, UpdatePhase, UpdateSnapshot};
 use anyhow::{Context, Result};
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, ModelRc, VecModel};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -108,6 +109,7 @@ pub fn run(config: SynlyConfig, force_start: bool) -> Result<()> {
         Arc::clone(&current_interaction),
         tray.state_sink(),
     );
+    spawn_listen_address_presenter(&runtime, &window, handle.snapshots());
     spawn_log_presenter(&runtime, &window);
     spawn_update_presenter(
         &runtime,
@@ -731,6 +733,61 @@ fn wire_close_to_tray(window: &AppWindow, handle: &crate::core::AppSupervisorHan
             }
         })
     });
+}
+
+fn spawn_listen_address_presenter(
+    runtime: &tokio::runtime::Runtime,
+    window: &AppWindow,
+    mut snapshots: tokio::sync::watch::Receiver<AppSnapshot>,
+) {
+    let window = window.as_weak();
+    runtime.spawn(async move {
+        let mut address = None;
+        let mut displayed = Vec::new();
+        loop {
+            // 切换网络时通配监听器不会重建, 仅在监听期间刷新网卡地址.
+            tokio::select! {
+                next = snapshots.wait_for(|snapshot| snapshot.listen_addr != address) => {
+                    let Ok(snapshot) = next else { break };
+                    address = snapshot.listen_addr;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(5)), if address.is_some() => {}
+            }
+            let addresses = address.map(listen_addresses).unwrap_or_default();
+            if addresses == displayed {
+                continue;
+            }
+            displayed.clone_from(&addresses);
+            if window
+                .upgrade_in_event_loop(move |window| {
+                    let rows = addresses
+                        .iter()
+                        .map(|address| address.to_string().into())
+                        .collect::<Vec<_>>();
+                    window.set_listen_addresses(ModelRc::new(VecModel::from(rows)));
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+fn listen_addresses(address: SocketAddr) -> Vec<SocketAddr> {
+    if address.is_ipv4() && address.ip().is_unspecified() {
+        match crate::discovery::local_ipv4_addresses() {
+            Ok(ips) if !ips.is_empty() => {
+                return ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip.into(), address.port()))
+                    .collect();
+            }
+            Err(error) => tracing::debug!(%error, "无法获取本机 IPv4 地址, 显示监听器绑定地址"),
+            _ => {}
+        }
+    }
+    vec![address]
 }
 
 fn spawn_snapshot_presenter(

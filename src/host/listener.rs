@@ -2,6 +2,7 @@ use crate::app::{configure_session_socket, print_host_ready, run_advertisement_u
 use crate::config::SynlyConfig;
 use crate::discovery::{self, Advertisement};
 use crate::protocol::PROTOCOL_VERSION;
+use crate::runtime_control::RuntimeEvent;
 use crate::runtime_options::RuntimeOptions;
 use anyhow::{Context, Result};
 use std::{net::SocketAddr, time::Duration};
@@ -43,7 +44,8 @@ impl Listener {
         let listener = TcpListener::bind(("0.0.0.0", options.pairing.port.unwrap_or(0)))
             .await
             .context("failed to bind TCP listener")?;
-        let port = listener.local_addr()?.port();
+        let address = listener.local_addr()?;
+        let port = address.port();
         let mut capabilities = options.control.capabilities();
         let initial = *capabilities.borrow_and_update();
         let details = Advertisement {
@@ -64,6 +66,7 @@ impl Listener {
             advertisement,
             shutdown,
         ));
+        options.control.report(RuntimeEvent::Listening(address));
         print_host_ready(&config.device, options, port);
         Ok((Self::Lan(listener), task))
     }

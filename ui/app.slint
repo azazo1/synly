@@ -60,6 +60,36 @@ component NavButton inherits Rectangle {
     }
 }
 
+component ListenAddresses inherits VerticalLayout {
+    in property <[string]> addresses;
+    private property <length> row-height: 16px;
+    private property <int> visible-rows: 3;
+    spacing: 3px;
+    vertical-stretch: 0;
+
+    Text {
+        text: root.addresses.length > root.visible-rows ? "监听地址 (\{root.addresses.length})" : "监听地址";
+        color: #c6cbc8;
+        font-size: 12px;
+    }
+    ScrollView {
+        height: min(root.addresses.length, root.visible-rows) * root.row-height;
+        horizontal-scrollbar-policy: always-off;
+        viewport-width: self.visible-width;
+        VerticalLayout {
+            for address in root.addresses: TextInput {
+                height: root.row-height;
+                text: address;
+                read-only: true;
+                single-line: true;
+                vertical-alignment: center;
+                color: #ffffff;
+                font-size: 11px;
+            }
+        }
+    }
+}
+
 component Panel inherits Rectangle {
     in property <string> title;
     background: #ffffff;
@@ -133,6 +163,7 @@ export component AppWindow inherits Window {
 
     in-out property <int> selected-page: 0;
     in property <string> lifecycle-text: "空闲";
+    in property <[string]> listen-addresses;
     in property <string> status-detail: "";
     in property <string> current-peer: "未连接";
     in property <bool> session-active: false;
@@ -304,6 +335,9 @@ export component AppWindow inherits Window {
                 NavButton { text: "日志"; active: root.selected-page == 5; clicked => { root.selected-page = 5; } }
                 NavButton { text: "About"; active: root.selected-page == 6; clicked => { root.selected-page = 6; } }
                 Rectangle { vertical-stretch: 1; }
+                if root.listen-addresses.length > 0: ListenAddresses {
+                    addresses: root.listen-addresses;
+                }
                 if root.status-version-is-link: TouchArea {
                     height: 28px;
                     clicked => { root.open-update-window(); }

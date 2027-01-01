@@ -133,6 +133,7 @@ pub struct InteractionEnvelope {
 #[derive(Debug)]
 pub enum RuntimeEvent {
     Lifecycle(RuntimeLifecycle),
+    Listening(std::net::SocketAddr),
     Connected(RuntimePeerSummary),
     Disconnected(RuntimePeerSummary),
     ActiveSession {

@@ -96,6 +96,7 @@ impl AppSettings {
 #[derive(Clone, Debug)]
 pub struct AppSnapshot {
     pub lifecycle: AppLifecycle,
+    pub listen_addr: Option<std::net::SocketAddr>,
     pub desired: RuntimeConfig,
     pub pending: Option<RuntimeConfig>,
     pub applied: Option<RuntimeConfig>,
@@ -119,6 +120,7 @@ impl AppSnapshot {
     pub fn idle(runtime: RuntimeConfig, settings: AppSettings) -> Self {
         Self {
             lifecycle: AppLifecycle::Idle,
+            listen_addr: None,
             desired: runtime,
             pending: None,
             applied: None,
